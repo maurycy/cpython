@@ -8,7 +8,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -246,7 +245,7 @@ class ControlServerTests:
         self.assertTrue(server.running)
         self.assertTrue(conn.closed)
 
-    def test_quit_does_not_wait_indefinitely_for_reply(self):
+    def test_quit_stops_sampling_before_reply(self):
         server = self.start_server()
         client = self.connect()
         self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
@@ -257,10 +256,10 @@ class ControlServerTests:
                 server.poll(timeout=0.01)
                 if server._quit_connection is not None:
                     break
-            self.assertTrue(server.running)
-            server._quit_deadline = time.monotonic()
-            server.poll(timeout=0)
-        self.assertFalse(server.running)
+            self.assertFalse(server.running)
+            self.assertFalse(server._quit_connection.closed)
+            with mock.patch.object(_control, "_QUIT_TIMEOUT", 0):
+                server.flush_quit_reply()
         self.assertTrue(server._quit_connection.closed)
         self.assertFalse(server._transport._connections)
 
@@ -401,7 +400,11 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                     server.poll(SHORT_TIMEOUT)  # EOF while blocked.
                     self.assertEqual(conn.outbuf, b"ok\n")
                     sock.send.side_effect = handle.send
-                    reply = self.request(server, client, b"")
+                    if command == b"quit\n":
+                        server.flush_quit_reply()
+                        reply = client.recv(4096)
+                    else:
+                        reply = self.request(server, client, b"")
                     self.assertEqual(reply, b"ok\n")
                     self.assertTrue(conn.closed)
                 server.stop()
@@ -540,6 +543,19 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
         client = self.connect()
         client.close()
         server.poll(timeout=0.05)
+        client = self.connect()
+        self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
+
+    def test_start_retries_disconnected_client(self):
+        connect = _winapi.ConnectNamedPipe
+
+        def disconnect(handle, *, overlapped):
+            self.connect().close()
+            return connect(handle, overlapped=overlapped)
+
+        with mock.patch.object(_winapi, "ConnectNamedPipe", disconnect):
+            server = self.start_server()
+        server.poll(timeout=0)
         client = self.connect()
         self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
 

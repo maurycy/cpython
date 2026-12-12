@@ -312,21 +312,16 @@ class NamedPipeTransport(Transport):
         )
         try:
             accept_op = _winapi.ConnectNamedPipe(handle, overlapped=True)
-        except BaseException:
+        except BaseException as exc:
             _winapi.CloseHandle(handle)
+            # A client may have connected and already closed its end
+            # of the pipe. Try again on the next poll.
+            if (isinstance(exc, OSError)
+                    and exc.winerror == _winapi.ERROR_NO_DATA):
+                return
             raise
         self._listener = handle
         self._accept_op = accept_op
-
-    def _relisten(self):
-        # A client can connect and disconnect between CreateNamedPipe
-        # and ConnectNamedPipe. Retry on the next poll in that case.
-        self._listener = self._accept_op = None
-        try:
-            self._listen(first=False)
-        except OSError as exc:
-            if exc.winerror != _winapi.ERROR_NO_DATA:
-                raise
 
     def _close_server(self):
         listener, self._listener = self._listener, None
@@ -357,7 +352,7 @@ class NamedPipeTransport(Transport):
 
     def _wait(self, timeout):
         if self._accept_op is None:
-            self._relisten()
+            self._listen(first=not self._connections)
         ready = []
         handles = []
         if self._accept_op is not None:
@@ -396,8 +391,9 @@ class NamedPipeTransport(Transport):
         except OSError:
             error = True
         # Keep the pipe name in use while creating the next instance.
+        self._listener = self._accept_op = None
         try:
-            self._relisten()
+            self._listen(first=False)
         except BaseException:
             self._close_handle(handle, accept_op)
             raise
@@ -484,7 +480,6 @@ class ControlServer:
         self.enabled = True
         self.running = True
         self._quit_connection = None
-        self._quit_deadline = None
         self._transport = _create_transport(address, self._process_input)
 
     def start(self):
@@ -505,28 +500,35 @@ class ControlServer:
                 time.sleep(timeout)
             return
 
-        if self._quit_deadline is not None:
-            remaining = max(0, self._quit_deadline - time.monotonic())
-            timeout = min(timeout, remaining)
         try:
             self._transport.poll(timeout)
-            if self._quit_connection is not None:
-                if time.monotonic() >= self._quit_deadline:
-                    self._transport.close_connection(self._quit_connection)
-                if self._quit_connection.closed:
-                    self.running = False
         except (OSError, SamplingControlError) as exc:
             self.stop()
             self._transport = None
             # A paused session can no longer receive an enable command.
-            if not self.enabled or self._quit_connection is not None:
+            if not self.enabled or not self.running:
                 self.running = False
                 action = "Stopping sampling."
             else:
                 action = "Sampling will continue without the control channel."
             print(f"Warning: {exc}. {action}", file=sys.stderr)
 
+    def flush_quit_reply(self):
+        """Send any pending quit reply after sampling stops."""
+        conn = self._quit_connection
+        if conn is None or conn.closed:
+            return
+        deadline = time.monotonic() + _QUIT_TIMEOUT
+        while not conn.closed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.stop()
+                break
+            self.poll(remaining)
+
     def _process_input(self, conn, chunk):
+        if not self.running:
+            return
         conn.inbuf.extend(chunk)
         while (newline := conn.inbuf.find(b"\n", 0, _MAX_INBUF_BYTES)) != -1:
             raw = conn.inbuf.take_bytes(newline + 1)
@@ -542,7 +544,13 @@ class ControlServer:
             case "enable" | "disable":
                 self.enabled = command == "enable"
                 reply = b"ok\n"
-            case "ping" | "quit":
+            case "quit":
+                self.running = False
+                self._quit_connection = conn
+                self._transport.send(conn, b"ok\n")
+                self._transport.close_connection(conn, after_flush=True)
+                return False
+            case "ping":
                 reply = b"ok\n"
             case "status":
                 reply = f"ok enabled={self.enabled}\n".encode("ascii")
@@ -550,11 +558,4 @@ class ControlServer:
                 reply = b"err unknown_command\n"
 
         self._transport.send(conn, reply)
-        if command != "quit":
-            return not conn.closed
-
-        if self._quit_connection is None:
-            self._quit_connection = conn
-            self._quit_deadline = time.monotonic() + _QUIT_TIMEOUT
-        self._transport.close_connection(conn, after_flush=True)
-        return False
+        return not conn.closed

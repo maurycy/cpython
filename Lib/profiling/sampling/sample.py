@@ -268,6 +268,9 @@ class SampleProfiler:
                     next_time += sample_interval_sec
 
                 running_time_sec = time.perf_counter() - start_time
+
+            if control_server is not None:
+                control_server.flush_quit_reply()
         except KeyboardInterrupt:
             interrupted = True
             running_time_sec = time.perf_counter() - start_time
@@ -723,6 +726,8 @@ def sample_live(
                     time.sleep(_CONTROL_IDLE_INTERVAL)
                 else:
                     control_server.poll(timeout=_CONTROL_IDLE_INTERVAL)
+            if control_server is not None:
+                control_server.flush_quit_reply()
         finally:
             collector.cleanup_curses()
 

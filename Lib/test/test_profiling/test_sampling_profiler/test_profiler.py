@@ -441,9 +441,7 @@ class TestSampleProfiler(unittest.TestCase):
     @staticmethod
     def _fake_control_server(*, enabled=True, running=True):
         """Build a control server stub for sample()."""
-        return types.SimpleNamespace(
-            enabled=enabled, running=running, poll=mock.Mock()
-        )
+        return mock.Mock(enabled=enabled, running=running)
 
     @requires_remote_subprocess_debugging()
     def test_paused_profiler_observes_target_exit(self):
@@ -515,6 +513,7 @@ class TestSampleProfiler(unittest.TestCase):
             sample_live(12345, collector, control_server=server)
         collector.mark_finished.assert_called_once()
         server.poll.assert_called_once()
+        server.flush_quit_reply.assert_called_once()
         collector.cleanup_curses.assert_called_once()
 
     def test_sample_continues_polling_control_server(self):
@@ -547,6 +546,7 @@ class TestSampleProfiler(unittest.TestCase):
                 mock.Mock(), duration_sec=SHORT_TIMEOUT, control_server=server
             )
         unwinder.instance.get_stack_trace.assert_not_called()
+        server.flush_quit_reply.assert_called_once()
 
     def test_sample_resumes_after_re_enable(self):
         server = self._fake_control_server(enabled=False)
