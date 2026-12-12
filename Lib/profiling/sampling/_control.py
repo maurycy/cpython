@@ -54,18 +54,10 @@ class _Connection:
 
 
 class Transport:
-    """Non-blocking byte-stream server driven by poll().
+    """Non-blocking transport for the sampling profiler.
 
-    ``on_data(conn, chunk)`` receives incoming bytes. ``send()`` writes
-    what it can and queues the rest. To close after sending queued
-    bytes, call ``close_connection(conn, after_flush=True)``.
-
-    Subclasses implement non-blocking ``_recv`` and ``_send``, returning
-    None when a connection is not ready and raising OSError on failure.
-    ``_wait`` reports ready connections or returns on timeout.
-    ``_send`` arranges write notifications while data remains unsent.
-    Transport manages connections and buffers. Subclasses handle
-    platform-specific I/O.
+    Subclasses handle I/O. The base class manages connections,
+    queues unsent data and passes incoming data to on_data(conn, chunk).
     """
 
     def __init__(self, address, on_data):
@@ -95,6 +87,7 @@ class Transport:
     def _send(self, conn):
         """Return the number of bytes sent, or None if still pending.
 
+        Arrange for write notifications while data remains unsent.
         The caller may append to conn.outbuf between calls, but must
         leave the unsent prefix intact until the write completes.
         """
@@ -369,21 +362,21 @@ class NamedPipeTransport(Transport):
         if self._accept_op is None:
             self._relisten()
         ready = []
-        events = []
+        handles = []
         if self._accept_op is not None:
-            events.append(self._accept_op.event)
+            handles.append(self._accept_op.event)
         for conn in self._connections:
             if conn.read_op is None:
                 ready.append((conn, selectors.EVENT_READ))
             else:
-                events.append(conn.read_op.event)
+                handles.append(conn.read_op.event)
             if conn.write_op is not None:
-                events.append(conn.write_op.event)
-        if not events:
+                handles.append(conn.write_op.event)
+        if not handles:
             return ready
 
         milliseconds = 0 if ready else max(0, int(timeout * 1000))
-        result = _winapi.WaitForMultipleObjects(events, False, milliseconds)
+        result = _winapi.WaitForMultipleObjects(handles, False, milliseconds)
         if result == _winapi.WAIT_TIMEOUT:
             return ready
 

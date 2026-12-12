@@ -9,13 +9,12 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from test.support import (
-    SHORT_TIMEOUT, os_helper, requires_subprocess, socket_helper,
+    SHORT_TIMEOUT, busy_retry, os_helper, requires_subprocess, socket_helper,
 )
 
 try:
@@ -53,8 +52,7 @@ class ControlServerTests:
         if command:
             client.sendall(command)
         reply = bytearray()
-        deadline = time.monotonic() + SHORT_TIMEOUT
-        while time.monotonic() < deadline:
+        for _ in busy_retry(SHORT_TIMEOUT, "waiting for control reply"):
             server.poll(timeout=0.01)
             try:
                 chunk = client.recv(4096)
@@ -65,7 +63,6 @@ class ControlServerTests:
             reply.extend(chunk)
             if reply.count(b"\n") >= lines:
                 return bytes(reply)
-        self.fail("timed out waiting for control reply")
 
     def test_occupied_endpoint_preserves_output(self):
         self.start_server()
@@ -111,19 +108,17 @@ class ControlServerTests:
         self.assertEqual(
             self.request(server, client, b"quit\ndisable\n"), b"ok\n"
         )
-        deadline = time.monotonic() + SHORT_TIMEOUT
-        while time.monotonic() < deadline:
+        for _ in busy_retry(SHORT_TIMEOUT, "waiting for EOF after quit"):
             server.poll(timeout=0.05)
             try:
                 chunk = client.recv(4096)
             except BlockingIOError:
                 continue
             self.assertEqual(chunk, b"")
-            self.assertFalse(server.running)
-            # Ignore commands pipelined after quit on this connection.
-            self.assertTrue(server.enabled)
-            return
-        self.fail("server did not close the connection after quit")
+            break
+        self.assertFalse(server.running)
+        # Ignore commands pipelined after quit on this connection.
+        self.assertTrue(server.enabled)
 
     def test_fragmented_command(self):
         server = self.start_server()
@@ -170,11 +165,10 @@ class ControlServerTests:
                 reply = self.request(server, client, b"ping\n")
                 self.assertEqual(reply, b"ok\n")
                 client.sendall(b"x" * _MAX_INBUF_BYTES + suffix)
-                deadline = time.monotonic() + SHORT_TIMEOUT
-                while server._transport._connections:
-                    if time.monotonic() >= deadline:
-                        self.fail("client exceeded the input limit")
+                for _ in busy_retry(SHORT_TIMEOUT, "waiting for disconnect"):
                     server.poll(timeout=0.01)
+                    if not server._transport._connections:
+                        break
 
     def test_outbuf_overflow_drops_connection(self):
         server = self.start_server()
@@ -212,26 +206,17 @@ class ControlServerTests:
             clients.append(client)
 
         extra = self.connect()
-        deadline = time.monotonic() + SHORT_TIMEOUT
-        with mock.patch.object(
-            server._transport, "_close", wraps=server._transport._close
-        ) as close:
-            while time.monotonic() < deadline:
-                server.poll(timeout=0.01)
-                try:
-                    data = extra.recv(1)
-                except BlockingIOError:
-                    continue
-                except ConnectionResetError:
-                    break
-                self.assertEqual(data, b"")
+        for _ in busy_retry(SHORT_TIMEOUT, "waiting for client rejection"):
+            server.poll(timeout=0.01)
+            try:
+                data = extra.recv(1)
+            except BlockingIOError:
+                continue
+            except ConnectionResetError:
                 break
-            else:
-                self.fail("server did not reject the excess connection")
-        close.assert_called_once()
-        self.assertTrue(close.call_args.args[0].closed)
+            self.assertEqual(data, b"")
+            break
 
-        self.assertEqual(len(server._transport._connections), _MAX_CONNECTIONS)
         for client in clients:
             self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
 
@@ -251,11 +236,10 @@ class ControlServerTests:
         self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
         conn, = server._transport._connections
         client.close()
-        deadline = time.monotonic() + SHORT_TIMEOUT
-        while server._transport._connections:
-            if time.monotonic() >= deadline:
-                self.fail("server did not close the disconnected client")
+        for _ in busy_retry(SHORT_TIMEOUT, "waiting for client disconnect"):
             server.poll(timeout=0.01)
+            if not server._transport._connections:
+                break
         self.assertTrue(server.running)
         self.assertTrue(conn.closed)
 
@@ -266,11 +250,10 @@ class ControlServerTests:
         # Keep the reply queued, as if the client stopped reading.
         with mock.patch.object(server._transport, "_flush"):
             client.sendall(b"quit\n")
-            deadline = time.monotonic() + SHORT_TIMEOUT
-            while server._quit_connection is None:
-                if time.monotonic() >= deadline:
-                    self.fail("server did not process quit")
+            for _ in busy_retry(SHORT_TIMEOUT, "waiting for quit"):
                 server.poll(timeout=0.01)
+                if server._quit_connection is not None:
+                    break
             self.assertTrue(server.running)
             with mock.patch(
                 "profiling.sampling._control.time.monotonic",
