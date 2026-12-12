@@ -308,7 +308,7 @@ def _run_with_sync(original_cmd, suppress_output=False):
         try:
             _wait_for_ready_signal(sync_sock, process, _SYNC_TIMEOUT_SEC)
         except (socket.timeout, SystemExit) as exc:
-            # A timeout or SIGTERM during startup must also stop the child.
+            # Stop the child on timeout or SIGTERM during startup.
             if process.poll() is None:
                 process.terminate()
                 try:

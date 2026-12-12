@@ -90,15 +90,15 @@ class _Connection:
 class Transport:
     """Non-blocking byte-stream server driven by poll().
 
-    Incoming bytes are passed to ``on_data(conn, chunk)``. ``send()`` writes
-    what it can at once and queues the rest. To close after sending queued
+    ``on_data(conn, chunk)`` receives incoming bytes. ``send()`` writes
+    what it can and queues the rest. To close after sending queued
     bytes, call ``close_connection(conn, after_flush=True)``.
 
     Subclasses implement non-blocking ``_recv`` and ``_send``, returning
     None when a connection is not ready and raising OSError on failure.
-    ``_wait`` reports connections to retry and may wait up to its timeout.
+    ``_wait`` reports ready connections or returns on timeout.
     ``_send`` arranges write notifications while data remains unsent.
-    This class owns the connection set and buffers; subclasses own handles.
+    We own the connection set and buffers. Subclasses own handles.
     """
 
     def __init__(self, address, on_data):
@@ -114,7 +114,7 @@ class Transport:
         raise NotImplementedError
 
     def _wait(self, timeout):
-        """Return (conn, events) pairs; conn is _ACCEPT for the listener."""
+        """Return (conn, events) pairs. Use _ACCEPT for the listener."""
         raise NotImplementedError
 
     def _accept(self):
@@ -291,7 +291,7 @@ class SocketTransport(Transport):
         except (BlockingIOError, InterruptedError):
             return None
         if not chunk and conn.outbuf:
-            # The peer closed its write half but can still read its replies.
+            # The peer closed its write half but can still read replies.
             conn.close_after_write = True
             self._selector.modify(conn.handle, selectors.EVENT_WRITE, conn)
             return None
@@ -356,8 +356,8 @@ class NamedPipeTransport(Transport):
         self._accept_op = accept_op
 
     def _relisten(self):
-        # A client that connected, wrote and left between CreateNamedPipe and
-        # ConnectNamedPipe makes the latter fail; try again on the next poll.
+        # A client can connect and disconnect between CreateNamedPipe
+        # and ConnectNamedPipe. Retry on the next poll in that case.
         self._listener = self._accept_op = None
         try:
             self._listen(first=False)
@@ -435,7 +435,7 @@ class NamedPipeTransport(Transport):
             _, error = accept_op.GetOverlappedResult(False)
         except OSError:
             error = True
-        # Keep the old instance open until the new listener owns the name.
+        # Keep the old pipe open until the new listener owns the name.
         try:
             self._relisten()
         except BaseException:
@@ -468,13 +468,13 @@ class NamedPipeTransport(Transport):
         if error:
             raise OSError(error, "pipe read failed")
         self._arm_read(conn)
-        # Disconnects raise ERROR_BROKEN_PIPE, so an empty read is not EOF.
+        # An empty read is not EOF. Disconnects raise ERROR_BROKEN_PIPE.
         return op.getbuffer() or None
 
     def _send(self, conn):
         op = conn.write_op
         if op is None:
-            # WriteFile keeps a reference to the buffer until it completes.
+            # WriteFile needs the buffer until the write completes.
             op, error = _winapi.WriteFile(
                 conn.handle, bytes(conn.outbuf), overlapped=True
             )
@@ -498,7 +498,7 @@ class NamedPipeTransport(Transport):
 
 @contextmanager
 def open_control(uri):
-    """Serve the CLI control endpoint for the duration of the command."""
+    """Serve the control endpoint while the CLI command runs."""
     if uri is None:
         yield None
         return
@@ -554,7 +554,7 @@ class ControlServer:
             self._transport.close_connection(conn)
 
     def _dispatch(self, conn, command):
-        """Handle one command; return False once the conversation is over."""
+        """Handle one command and return whether to keep reading."""
         match command:
             case "enable" | "disable":
                 self.enabled = command == "enable"

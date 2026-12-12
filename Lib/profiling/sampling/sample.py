@@ -49,7 +49,7 @@ MAX_PENDING_SAMPLES = 8192
 # Limit polling overhead while sampling.
 _CONTROL_POLL_INTERVAL = 0.001
 
-# Service the keyboard and check for target exit while no samples arrive.
+# Check for keyboard input and target exit while sampling is idle.
 _CONTROL_IDLE_INTERVAL = 0.05
 
 
@@ -191,7 +191,7 @@ class SampleProfiler:
                         if paused_since is None:
                             paused_since = running_time_sec
                         if current_time >= next_target_check:
-                            # A zombie still has a PID but no Python runtime.
+                            # A zombie has a PID but no Python runtime.
                             if not _remote_debugging.is_python_process(
                                 self.pid
                             ):
@@ -562,7 +562,7 @@ def sample(
         gc: Whether to include GC frames
         opcodes: Whether to include opcode information
         blocking: Whether to stop all threads for consistent snapshots
-        control_server: Optional server for pausing, resuming, or stopping
+        control_server: Optional server to pause, resume, or stop
             sampling. Pauses count towards duration_sec.
 
     Returns:
@@ -663,7 +663,7 @@ def sample_live(
         gc: Whether to include GC frames
         opcodes: Whether to include opcode information
         blocking: Whether to stop all threads for consistent snapshots
-        control_server: Optional server for pausing, resuming, or stopping
+        control_server: Optional server to pause, resume, or stop
             sampling. Pauses count towards duration_sec.
 
     Returns:

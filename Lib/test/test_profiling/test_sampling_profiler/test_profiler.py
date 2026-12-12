@@ -440,7 +440,7 @@ class TestSampleProfiler(unittest.TestCase):
 
     @staticmethod
     def _fake_control_server(*, enabled=True, running=True):
-        """Build a minimal control_server stub for sample() integration."""
+        """Build a control server stub for sample()."""
         return types.SimpleNamespace(
             enabled=enabled, running=running, poll=mock.Mock()
         )
@@ -484,7 +484,7 @@ class TestSampleProfiler(unittest.TestCase):
             server = self._fake_control_server(enabled=False)
             server.poll.side_effect = lambda timeout: time.sleep(timeout)
             collector = mock.Mock()
-            # Leave the target unreaped until the sampler detects its exit.
+            # Let the sampler detect the exit before reaping the target.
             target.socket.shutdown(socket.SHUT_WR)
             with contextlib.redirect_stdout(io.StringIO()):
                 profiler.sample(
@@ -528,7 +528,7 @@ class TestSampleProfiler(unittest.TestCase):
             server.running = False
 
         server.poll.side_effect = quit_on_poll
-        # Fail if the display loops waiting for another key after remote quit.
+        # Fail if the display waits for another key after remote quit.
         collector._handle_input.side_effect = [
             None, AssertionError("quit was missed")
         ]

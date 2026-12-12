@@ -965,7 +965,7 @@ class TestDeepGeneratorFrameCache(unittest.TestCase):
     "macOS profiling requires elevated permissions",
 )
 class TestControlSocketIntegration(unittest.TestCase):
-    """End-to-end tests for the --control socket via in-process sample()."""
+    """Test the --control socket with an in-process sampler."""
 
     def test_control_socket_disable_enable_quit_cycle(self):
         path = socket_helper.create_unix_domain_name()

@@ -108,7 +108,7 @@ class ControlServerTests:
                 self.assertEqual(server.enabled, expected_enabled)
 
     def test_dispatch_quit_sets_running_and_closes(self):
-        """quit replies ok, sets running=False, and closes the connection."""
+        """quit replies ok, sets running=False and disconnects."""
         server = self.start_server()
         client = self.connect()
         self.assertEqual(
@@ -354,7 +354,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
             server.stop()
 
     def test_close_server_preserves_replaced_path(self):
-        """stop() refuses to unlink a different file at the same path."""
+        """stop() leaves a replacement file at the same path intact."""
         server = self.start_server()
         os.unlink(self.path)
         replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -755,7 +755,7 @@ class ControlCLITests(unittest.TestCase):
         )
 
     def test_cli_rejects_bad_uri(self):
-        """An unsupported control URI scheme is rejected during validation."""
+        """The CLI rejects unsupported control URI schemes."""
         argv = [
             "profiling.sampling.cli",
             "attach",
