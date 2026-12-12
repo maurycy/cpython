@@ -9,7 +9,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from urllib.parse import unquote_to_bytes, urlsplit
 
-from .errors import ControlError, ControlURIError
+from .errors import SamplingControlError, SamplingControlURIError
 
 if os.name == "nt":
     import _winapi
@@ -29,20 +29,20 @@ def parse_control_uri(uri, *, allowed_schemes=None):
         allowed_schemes = ("pipe",) if os.name == "nt" else ("unix",)
     scheme, sep, path = uri.partition(":")
     if not sep:
-        raise ControlURIError("control URI must include a scheme")
+        raise SamplingControlURIError("control URI must include a scheme")
 
     if scheme not in allowed_schemes or scheme not in ("unix", "pipe"):
         expected = ", ".join(allowed_schemes)
-        raise ControlURIError(
+        raise SamplingControlURIError(
             f"unsupported control URI scheme {scheme!r}; "
             f"expected one of: {expected}"
         )
     if not path:
-        raise ControlURIError("control URI path must not be empty")
+        raise SamplingControlURIError("control URI path must not be empty")
     if scheme == "pipe":
         if (not path.lower().startswith(_PIPE_PREFIX)
                 or len(path) == len(_PIPE_PREFIX)):
-            raise ControlURIError(
+            raise SamplingControlURIError(
                 r"control pipe path must start with \\.\pipe\ "
                 "and include a name"
             )
@@ -59,7 +59,9 @@ def parse_control_uri(uri, *, allowed_schemes=None):
             raise ValueError("path must not contain null bytes")
         return scheme, path
     except ValueError as exc:
-        raise ControlURIError(f"invalid control {scheme} URI: {exc}") from None
+        raise SamplingControlURIError(
+            f"invalid control {scheme} URI: {exc}"
+        ) from None
 
 
 def _create_transport(uri, on_data):
@@ -139,7 +141,7 @@ class Transport:
             self._listen()
         except OSError as exc:
             self._close_server()
-            raise ControlError(
+            raise SamplingControlError(
                 f"failed to start {self._description} {self._address!r}: {exc}"
             ) from exc
 
@@ -160,7 +162,9 @@ class Transport:
                         and conn in self._connections):
                     self._flush(conn)
         except OSError as exc:
-            raise ControlError(f"{self._description} failed: {exc}") from exc
+            raise SamplingControlError(
+                f"{self._description} failed: {exc}"
+            ) from exc
 
     def send(self, conn, data):
         if conn not in self._connections:
@@ -258,8 +262,9 @@ class SocketTransport(Transport):
         except FileNotFoundError:
             pass
         except OSError as exc:
-            raise ControlError(
-                f"failed to remove control socket {self._cleanup_path!r}: {exc}"
+            raise SamplingControlError(
+                f"failed to remove control socket "
+                f"{self._cleanup_path!r}: {exc}"
             ) from exc
 
     def _wait(self, timeout):
@@ -515,7 +520,6 @@ def open_control(uri):
 
 class ControlServer:
     def __init__(self, uri):
-        self.uri = uri
         self.enabled = True
         self.running = True
         self._quit_connection = None
@@ -543,7 +547,7 @@ class ControlServer:
         conn.inbuf.extend(chunk)
         while (newline := conn.inbuf.find(b"\n", 0, _MAX_INBUF_BYTES)) != -1:
             raw = conn.inbuf.take_bytes(newline + 1)
-            line = raw[:-1].decode("utf-8", "replace").strip()
+            line = raw.decode("utf-8", "replace").strip()
             if not self._dispatch(conn, line):
                 return
         if len(conn.inbuf) > _MAX_INBUF_BYTES:

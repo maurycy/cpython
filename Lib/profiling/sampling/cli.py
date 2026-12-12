@@ -17,8 +17,8 @@ from .errors import (
     SamplingUnknownProcessError,
     SamplingModuleNotFoundError,
     SamplingScriptNotFoundError,
-    ControlError,
-    ControlURIError,
+    SamplingControlError,
+    SamplingControlURIError,
 )
 from .sample import sample, sample_live, dump_stack, _is_process_running
 from .dump import print_stack_dump
@@ -1024,7 +1024,7 @@ def main():
     locale.setlocale(locale.LC_ALL, "")
     try:
         _main()
-    except ControlError as exc:
+    except SamplingControlError as exc:
         sys.exit(f"Error: {exc}")
     finally:
         locale.setlocale(locale.LC_ALL, old_locale)
@@ -1186,7 +1186,7 @@ Examples:
         with open_control(getattr(args, "control", None)) as server:
             args.control_server = server
             handler(args)
-    except ControlURIError as exc:
+    except SamplingControlURIError as exc:
         parser.error(str(exc))
 
 
