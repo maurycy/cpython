@@ -12,7 +12,9 @@ import unittest
 try:
     import _remote_debugging  # noqa: F401
     from profiling.sampling.constants import PROFILING_MODE_ALL, PROFILING_MODE_WALL
-    from profiling.sampling.sample import LiveStatsCollector, SampleProfiler, dump_stack, sample_live
+    from profiling.sampling.sample import (
+        LiveStatsCollector, SampleProfiler, dump_stack, sample_live,
+    )
     from profiling.sampling.pstats_collector import PstatsCollector
 except ImportError:
     raise unittest.SkipTest(
@@ -217,6 +219,7 @@ class TestSampleProfiler(unittest.TestCase):
 
         stack_frames = [mock.sentinel.stack_frames]
         mock_collector = mock.MagicMock()
+        mock_collector.aggregating = False
 
         with self._patched_unwinder() as u:
             u.instance.get_stack_trace.return_value = stack_frames
@@ -229,7 +232,7 @@ class TestSampleProfiler(unittest.TestCase):
                 pid=12345, sample_interval_usec=10000, all_threads=False
             )
 
-            times = [0.0, 0.01, 0.011, 0.02, 0.03, 0.04, 0.05]
+            times = [0.0, 0.01, 0.011, 0.02, 0.03]
             with mock.patch("time.perf_counter", side_effect=times):
                 with io.StringIO() as output:
                     with mock.patch("sys.stdout", output):
@@ -266,7 +269,6 @@ class TestSampleProfiler(unittest.TestCase):
                 0.03, 0.031,
                 0.04, 0.041,
                 0.05, 0.051,
-                0.06, 0.061,
             ]
             with mock.patch("profiling.sampling.sample.MAX_PENDING_SAMPLES", 2):
                 with mock.patch("time.perf_counter", side_effect=times):
@@ -329,7 +331,7 @@ class TestSampleProfiler(unittest.TestCase):
             mock_collector = mock.MagicMock()
 
             # Control timing to run exactly 5 samples
-            times = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08]
+            times = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06]
 
             with mock.patch("time.perf_counter", side_effect=times):
                 with io.StringIO() as output:
@@ -383,9 +385,6 @@ class TestSampleProfiler(unittest.TestCase):
                 0.5,
                 0.6,
                 0.7,
-                0.8,
-                0.9,
-                1.0,
             ]  # Extra time points to avoid StopIteration
 
             with mock.patch("time.perf_counter", side_effect=times):
@@ -423,7 +422,7 @@ class TestSampleProfiler(unittest.TestCase):
                 pid=12345, sample_interval_usec=10000, all_threads=False
             )
             mock_collector = mock.MagicMock()
-            times = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06]
+            times = [0.0, 0.01, 0.02, 0.03, 0.04]
             with mock.patch("time.perf_counter", side_effect=times):
                 with io.StringIO() as output:
                     with mock.patch("sys.stdout", output):
@@ -442,7 +441,9 @@ class TestSampleProfiler(unittest.TestCase):
     @staticmethod
     def _fake_control_server(*, enabled=True, running=True):
         """Build a minimal control_server stub for sample() integration."""
-        return types.SimpleNamespace(enabled=enabled, running=running, poll=mock.Mock())
+        return types.SimpleNamespace(
+            enabled=enabled, running=running, poll=mock.Mock()
+        )
 
     def test_final_flush_excluded_from_duration(self):
         def sample_with_flush_delay(delay):
@@ -470,20 +471,26 @@ class TestSampleProfiler(unittest.TestCase):
                 collector.collect.assert_called_once()
                 return collector.set_stats.call_args.args
 
-        self.assertEqual(sample_with_flush_delay(0), sample_with_flush_delay(0.1))
+        self.assertEqual(
+            sample_with_flush_delay(0), sample_with_flush_delay(0.1)
+        )
 
     @requires_remote_subprocess_debugging()
     def test_paused_profiler_observes_target_exit(self):
         with test_subprocess("_test_sock.recv(1)") as target:
-            profiler = SampleProfiler(target.process.pid, 1000, all_threads=False)
+            profiler = SampleProfiler(
+                target.process.pid, 1000, all_threads=False
+            )
             server = self._fake_control_server(enabled=False)
             server.poll.side_effect = lambda timeout: time.sleep(timeout)
             collector = mock.Mock()
-            # Leave the target unreaped until the paused sampler observes its exit.
+            # Leave the target unreaped until the sampler detects its exit.
             target.socket.shutdown(socket.SHUT_WR)
             with contextlib.redirect_stdout(io.StringIO()):
-                profiler.sample(collector, duration_sec=SHORT_TIMEOUT,
-                                control_server=server)
+                profiler.sample(
+                    collector, duration_sec=SHORT_TIMEOUT,
+                    control_server=server,
+                )
             collector.collect.assert_not_called()
             duration = collector.set_stats.call_args.args[1]
             self.assertLess(duration, SHORT_TIMEOUT, "missed target exit")
@@ -492,11 +499,17 @@ class TestSampleProfiler(unittest.TestCase):
     @unittest.skipIf(LiveStatsCollector is None, "requires curses")
     def test_live_keyboard_quit_while_paused(self):
         collector = mock.Mock(spec=LiveStatsCollector, running=True)
-        collector._handle_input.side_effect = lambda: setattr(collector, "running", False)
+
+        def quit_live():
+            collector.running = False
+
+        collector._handle_input.side_effect = quit_live
         server = self._fake_control_server(enabled=False)
         with (
             self._patched_unwinder() as unwinder,
-            mock.patch("_remote_debugging.is_python_process", return_value=True),
+            mock.patch(
+                "_remote_debugging.is_python_process", return_value=True
+            ),
         ):
             profiler = SampleProfiler(12345, 1000, all_threads=False)
             profiler.sample(collector, duration_sec=0.1, control_server=server)
@@ -506,15 +519,28 @@ class TestSampleProfiler(unittest.TestCase):
 
     @unittest.skipIf(LiveStatsCollector is None, "requires curses")
     def test_finished_live_display_polls_control(self):
-        collector = mock.Mock(running=True, successful_samples=200, sample_interval_usec=1000)
+        collector = mock.Mock(
+            running=True, successful_samples=200, sample_interval_usec=1000
+        )
         server = self._fake_control_server()
-        server.poll.side_effect = lambda timeout: setattr(server, "running", False)
+
+        def quit_on_poll(timeout):
+            server.running = False
+
+        server.poll.side_effect = quit_on_poll
         # Fail if the display loops waiting for another key after remote quit.
-        collector._handle_input.side_effect = [None, AssertionError("quit was missed")]
+        collector._handle_input.side_effect = [
+            None, AssertionError("quit was missed")
+        ]
         with (
-            mock.patch("profiling.sampling.sample._is_process_running", return_value=True),
+            mock.patch(
+                "profiling.sampling.sample._is_process_running",
+                return_value=True,
+            ),
             mock.patch("profiling.sampling.sample.SampleProfiler"),
-            mock.patch("curses.wrapper", side_effect=lambda run: run(mock.Mock())),
+            mock.patch(
+                "curses.wrapper", side_effect=lambda run: run(mock.Mock())
+            ),
         ):
             sample_live(12345, collector, control_server=server)
         collector.mark_finished.assert_called_once()
@@ -522,42 +548,35 @@ class TestSampleProfiler(unittest.TestCase):
         collector.cleanup_curses.assert_called_once()
 
     def test_sample_polls_control_server_periodically(self):
-        """Test that sample() drives control_server.poll() during the loop."""
-        control_server = self._fake_control_server()
-        mock_collector = mock.MagicMock()
-        times = [1000.0 + i * 0.01 for i in range(60)]
-        with self._patched_unwinder() as u:
-            u.instance.get_stack_trace.return_value = []
-            profiler = SampleProfiler(
-                pid=12345, sample_interval_usec=10000, all_threads=False
+        server = self._fake_control_server()
+
+        def poll(timeout):
+            if server.poll.call_count == 2:
+                server.running = False
+
+        server.poll.side_effect = poll
+        with (
+            self._patched_unwinder() as unwinder,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            unwinder.instance.get_stack_trace.return_value = []
+            profiler = SampleProfiler(12345, 1000, all_threads=False)
+            profiler.sample(
+                mock.Mock(), duration_sec=SHORT_TIMEOUT, control_server=server
             )
-            with mock.patch("time.perf_counter", side_effect=times):
-                with io.StringIO() as output:
-                    with mock.patch("sys.stdout", output):
-                        profiler.sample(
-                            mock_collector,
-                            duration_sec=0.2,
-                            control_server=control_server,
-                        )
-        self.assertTrue(control_server.poll.called)
+        self.assertEqual(server.poll.call_count, 2)
 
     def test_sample_breaks_when_control_running_false(self):
-        """Test that sample() exits immediately when control.running is False."""
-        control_server = self._fake_control_server(running=False)
-        mock_collector = mock.MagicMock()
-        with self._patched_unwinder() as u:
-            u.instance.get_stack_trace.return_value = []
-            profiler = SampleProfiler(
-                pid=12345, sample_interval_usec=10000, all_threads=False
+        server = self._fake_control_server(running=False)
+        with (
+            self._patched_unwinder() as unwinder,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            profiler = SampleProfiler(12345, 1000, all_threads=False)
+            profiler.sample(
+                mock.Mock(), duration_sec=SHORT_TIMEOUT, control_server=server
             )
-            with io.StringIO() as output:
-                with mock.patch("sys.stdout", output):
-                    profiler.sample(
-                        mock_collector,
-                        duration_sec=60,
-                        control_server=control_server,
-                    )
-        mock_collector.collect.assert_not_called()
+        unwinder.instance.get_stack_trace.assert_not_called()
 
     def test_sample_resumes_after_re_enable(self):
         server = self._fake_control_server(enabled=False)
@@ -576,15 +595,20 @@ class TestSampleProfiler(unittest.TestCase):
         collector.collect.side_effect = stop_after_sample
         with (
             self._patched_unwinder() as unwinder,
-            mock.patch("_remote_debugging.is_python_process", return_value=True),
+            mock.patch(
+                "_remote_debugging.is_python_process", return_value=True
+            ),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            unwinder.instance.get_stack_trace.return_value = mock.sentinel.stack
+            stack = mock.sentinel.stack
+            unwinder.instance.get_stack_trace.return_value = stack
             profiler = SampleProfiler(12345, 1000, all_threads=False)
-            profiler.sample(collector, duration_sec=SHORT_TIMEOUT, control_server=server)
+            profiler.sample(
+                collector, duration_sec=SHORT_TIMEOUT, control_server=server
+            )
 
         self.assertTrue(server.enabled)
-        collector.collect.assert_called_once_with(mock.sentinel.stack)
+        collector.collect.assert_called_once_with(stack)
         elapsed, sample_rate = collector.set_stats.call_args.args[1:3]
         # The reported rate excludes the time spent paused.
         self.assertGreater(sample_rate, 1 / elapsed)

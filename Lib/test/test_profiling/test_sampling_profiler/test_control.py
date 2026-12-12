@@ -2,22 +2,25 @@
 
 import errno
 import io
+import os
+import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
-import os
-import selectors
-import socket
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
-from test.support import SHORT_TIMEOUT, os_helper, requires_subprocess, socket_helper
+from test.support import (
+    SHORT_TIMEOUT, os_helper, requires_subprocess, socket_helper,
+)
 
 try:
+    from profiling.sampling import cli
     from profiling.sampling._control import (
         ControlServer,
         NamedPipeTransport,
@@ -27,8 +30,9 @@ try:
         _MAX_OUTBUF_BYTES,
         parse_control_uri,
     )
-    from profiling.sampling.cli import LiveStatsCollector, main
-    from profiling.sampling.errors import ControlError, ControlURIError
+    from profiling.sampling.errors import (
+        SamplingControlError, SamplingControlURIError,
+    )
 except ImportError:
     raise unittest.SkipTest(
         "Test only runs when profiling.sampling is available"
@@ -67,63 +71,49 @@ class ControlServerTests:
         self.fail("timed out waiting for control reply")
 
     def test_occupied_endpoint_preserves_output(self):
-        from _remote_debugging import BinaryWriter
-        from .test_binary_format import make_frame, make_interpreter, make_thread
-
         self.start_server()
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp, "original.bin")
-            writer = BinaryWriter(str(output), 1000, 0)
-            stack = make_thread(1, [make_frame("saved.py", 1, "saved")])
-            writer.write_sample([make_interpreter(0, [stack])], 1000)
-            writer.finalize()
-            del writer
-            original = output.read_bytes()
+            original = b"existing profile"
+            output.write_bytes(original)
             script = Path(tmp, "target.py")
             script.touch()
-            for command, target in (("attach", str(os.getpid())), ("run", str(script))):
+            cases = (("attach", str(os.getpid())), ("run", str(script)))
+            for command, target in cases:
                 argv = ["profiler", command, "--binary", "-o", str(output),
                         "--control", self.uri, target]
                 with (
                     self.subTest(command=command),
                     mock.patch("sys.argv", argv),
-                    mock.patch("profiling.sampling.cli._run_with_sync") as launch,
+                    mock.patch.object(cli, "_run_with_sync") as launch,
                     self.assertRaisesRegex(SystemExit, "failed to start"),
                 ):
-                    main()
+                    cli.main()
                 launch.assert_not_called()
                 self.assertEqual(output.read_bytes(), original)
 
     def test_dispatch_basic_commands(self):
-        """enable/disable/ping/unknown produce the documented replies."""
         server = self.start_server()
         client = self.connect()
         cases = [
+            (b"status\n", b"ok enabled=True\n", True),
             (b"enable\n", b"ok\n", True),
             (b"disable\n", b"ok\n", False),
             (b"ping\n", b"ok\n", False),
-            (b"pingu nut nut\n", b"err unknown_command\n", False),
+            (b"pingu extra\n", b"err unknown_command\n", False),
         ]
         for command, reply, expected_enabled in cases:
             with self.subTest(command=command):
                 self.assertEqual(self.request(server, client, command), reply)
-                if command in (b"enable\n", b"disable\n"):
-                    self.assertEqual(server.enabled, expected_enabled)
-
-    def test_dispatch_status_format(self):
-        """status reply exposes the enabled flag."""
-        server = self.start_server()
-        client = self.connect()
-        self.assertEqual(
-            self.request(server, client, b"status\n"),
-            b"ok enabled=True\n",
-        )
+                self.assertEqual(server.enabled, expected_enabled)
 
     def test_dispatch_quit_sets_running_and_closes(self):
         """quit replies ok, sets running=False, and closes the connection."""
         server = self.start_server()
         client = self.connect()
-        self.assertEqual(self.request(server, client, b"quit\n"), b"ok\n")
+        self.assertEqual(
+            self.request(server, client, b"quit\ndisable\n"), b"ok\n"
+        )
         deadline = time.monotonic() + SHORT_TIMEOUT
         while time.monotonic() < deadline:
             server.poll(timeout=0.05)
@@ -133,6 +123,7 @@ class ControlServerTests:
                 continue
             self.assertEqual(chunk, b"")
             self.assertFalse(server.running)
+            self.assertTrue(server.enabled)  # Ignore commands after quit.
             return
         self.fail("server did not close the connection after quit")
 
@@ -149,10 +140,9 @@ class ControlServerTests:
     def test_pipelined_commands(self):
         server = self.start_server()
         client = self.connect()
-        self.assertEqual(
-            self.request(server, client, b"disable\nstatus\nenable\n", lines=3),
-            b"ok\nok enabled=False\nok\n",
-        )
+        commands = b"disable\nstatus\nenable\n"
+        reply = self.request(server, client, commands, lines=3)
+        self.assertEqual(reply, b"ok\nok enabled=False\nok\n")
         self.assertTrue(server.enabled)
 
     @mock.patch("profiling.sampling._control._MAX_INBUF_BYTES", 8)
@@ -163,14 +153,6 @@ class ControlServerTests:
         self.assertEqual(
             self.request(server, client, b"ing\nping\n", lines=2), b"ok\nok\n"
         )
-
-    def test_commands_after_quit_are_ignored(self):
-        server = self.start_server()
-        client = self.connect()
-        self.assertEqual(
-            self.request(server, client, b"quit\ndisable\n"), b"ok\n"
-        )
-        self.assertTrue(server.enabled)
 
     def test_idle_client_does_not_block_other_clients(self):
         server = self.start_server()
@@ -187,12 +169,13 @@ class ControlServerTests:
         for suffix in (b"x", b"\n"):
             with self.subTest(suffix=suffix):
                 client = self.connect()
-                self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
+                reply = self.request(server, client, b"ping\n")
+                self.assertEqual(reply, b"ok\n")
                 client.sendall(b"x" * _MAX_INBUF_BYTES + suffix)
                 deadline = time.monotonic() + SHORT_TIMEOUT
                 while server._transport._connections:
                     if time.monotonic() >= deadline:
-                        self.fail("server did not drop client over the inbuf cap")
+                        self.fail("client exceeded the input limit")
                     server.poll(timeout=0.01)
 
     def test_outbuf_overflow_drops_connection(self):
@@ -348,11 +331,10 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
 
     def test_start_fails_on_occupied_path(self):
-        """start() raises ControlError when the path is already bound."""
         squatter = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         socket_helper.bind_unix_socket(squatter, self.path)
         self.addCleanup(squatter.close)
-        with self.assertRaisesRegex(ControlError, "failed to start"):
+        with self.assertRaisesRegex(SamplingControlError, "failed to start"):
             server = ControlServer(self.uri)
             self.addCleanup(server.stop)
             server.start()
@@ -366,7 +348,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                 side_effect=PermissionError,
             ),
             self.assertRaisesRegex(
-                ControlError, "failed to remove control socket"
+                SamplingControlError, "failed to remove control socket"
             ),
         ):
             server.stop()
@@ -429,15 +411,16 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                 server.poll(SHORT_TIMEOUT)
                 conn, = server._transport._connections
                 handle = conn.handle
-                with mock.patch.object(conn, "handle", wraps=handle) as wrapped:
-                    wrapped.send.side_effect = BlockingIOError
+                with mock.patch.object(conn, "handle", wraps=handle) as sock:
+                    sock.send.side_effect = BlockingIOError
                     client.sendall(command)
                     client.shutdown(socket.SHUT_WR)
                     server.poll(SHORT_TIMEOUT)  # Read command, queue reply.
-                    server.poll(SHORT_TIMEOUT)  # Read EOF while write is blocked.
+                    server.poll(SHORT_TIMEOUT)  # EOF while blocked.
                     self.assertEqual(conn.outbuf, b"ok\n")
-                    wrapped.send.side_effect = handle.send
-                    self.assertEqual(self.request(server, client, b""), b"ok\n")
+                    sock.send.side_effect = handle.send
+                    reply = self.request(server, client, b"")
+                    self.assertEqual(reply, b"ok\n")
                     self.assertTrue(conn.closed)
                 server.stop()
 
@@ -449,7 +432,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                 server._transport._selector, "select", side_effect=error
             ),
             self.assertRaisesRegex(
-                ControlError, "control socket failed"
+                SamplingControlError, "control socket failed"
             ) as cm,
         ):
             server.poll(timeout=0)
@@ -462,7 +445,9 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
             listener.accept.side_effect = OSError(
                 errno.EMFILE, "too many files"
             )
-            with self.assertRaisesRegex(ControlError, "control socket failed"):
+            with self.assertRaisesRegex(
+                SamplingControlError, "control socket failed"
+            ):
                 server.poll(timeout=SHORT_TIMEOUT)
 
     def test_accept_ignores_transient_errors(self):
@@ -514,7 +499,9 @@ class PipeClient:
     def recv(self, size):
         try:
             if self.read is None:
-                self.read, _ = _winapi.ReadFile(self.handle, size, overlapped=True)
+                self.read, _ = _winapi.ReadFile(
+                    self.handle, size, overlapped=True
+                )
                 self.operations.append(self.read)
             if (_winapi.WaitForSingleObject(self.read.event, 0)
                     != _winapi.WAIT_OBJECT_0):
@@ -562,7 +549,7 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
         self.start_server()
         server = ControlServer(self.uri)
         self.addCleanup(server.stop)
-        with self.assertRaisesRegex(ControlError, "failed to start"):
+        with self.assertRaisesRegex(SamplingControlError, "failed to start"):
             server.start()
 
     def test_stop_with_pending_accept(self):
@@ -620,7 +607,9 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
             mock.patch.object(
                 _winapi, "CloseHandle", wraps=_winapi.CloseHandle
             ) as close,
-            self.assertRaisesRegex(ControlError, "control pipe failed") as cm,
+            self.assertRaisesRegex(
+                SamplingControlError, "control pipe failed"
+            ) as cm,
         ):
             server.poll(timeout=SHORT_TIMEOUT)
         self.assertIs(cm.exception.__cause__, error)
@@ -661,17 +650,22 @@ class ControlURITests(unittest.TestCase):
             "unix:///tmp/a%00b",
         ):
             with self.subTest(uri=uri):
-                with self.assertRaisesRegex(ControlURIError, "control unix"):
+                with self.assertRaisesRegex(
+                    SamplingControlURIError, "control unix"
+                ):
                     parse_control_uri(uri, allowed_schemes=("unix",))
 
     def test_parse_control_uri_rejects_query_and_fragment(self):
         for suffix in ("?", "#", "?a=b", "#fragment"):
             with self.subTest(suffix=suffix):
-                with self.assertRaisesRegex(ControlURIError, "query and fragment"):
-                    parse_control_uri("unix:///tmp/x" + suffix, allowed_schemes=("unix",))
+                with self.assertRaisesRegex(
+                    SamplingControlURIError, "query and fragment"
+                ):
+                    parse_control_uri(
+                        "unix:///tmp/x" + suffix, allowed_schemes=("unix",)
+                    )
 
     def test_parse_control_uri_rejects_invalids(self):
-        """parse_control_uri raises ControlURIError on malformed URIs."""
         cases = [
             ("/tmp/x", "must include a scheme"),
             ("unix:", "path must not be empty"),
@@ -680,7 +674,7 @@ class ControlURITests(unittest.TestCase):
         ]
         for uri, expected in cases:
             with self.subTest(uri=uri):
-                with self.assertRaisesRegex(ControlURIError, expected):
+                with self.assertRaisesRegex(SamplingControlURIError, expected):
                     parse_control_uri(uri, allowed_schemes=("unix",))
 
     def test_parse_control_uri_valid_pipe(self):
@@ -696,8 +690,12 @@ class ControlURITests(unittest.TestCase):
     def test_parse_control_uri_rejects_invalid_pipe_paths(self):
         for path in ("tachyon", "\\\\.\\pipe\\", r"\\remote\pipe\tachyon"):
             with self.subTest(path=path):
-                with self.assertRaisesRegex(ControlURIError, "control pipe path"):
-                    parse_control_uri(f"pipe:{path}", allowed_schemes=("pipe",))
+                with self.assertRaisesRegex(
+                    SamplingControlURIError, "control pipe path"
+                ):
+                    parse_control_uri(
+                        f"pipe:{path}", allowed_schemes=("pipe",)
+                    )
 
     def test_platform_schemes(self):
         cases = (
@@ -705,13 +703,16 @@ class ControlURITests(unittest.TestCase):
             ("nt", r"pipe:\\.\pipe\tachyon", "unix:///tmp/tachyon.sock"),
         )
         for platform, supported, unsupported in cases:
-            with self.subTest(platform=platform):
-                with mock.patch("profiling.sampling._control.os.name", platform):
-                    parse_control_uri(supported)
-                    with self.assertRaisesRegex(ControlURIError, "unsupported"):
-                        parse_control_uri("tcp://127.0.0.1:9000")
-                    with self.assertRaisesRegex(ControlURIError, "unsupported"):
-                        parse_control_uri(unsupported)
+            with (
+                self.subTest(platform=platform),
+                mock.patch("profiling.sampling._control.os.name", platform),
+            ):
+                parse_control_uri(supported)
+                for uri in ("tcp://127.0.0.1:9000", unsupported):
+                    with self.assertRaisesRegex(
+                        SamplingControlURIError, "unsupported"
+                    ):
+                        parse_control_uri(uri)
 
     def test_factory_selects_transport(self):
         if os.name == "nt":
@@ -746,9 +747,12 @@ class ControlCLITests(unittest.TestCase):
             mock.patch("sys.stderr", io.StringIO()) as stderr,
             self.assertRaises(SystemExit) as cm,
         ):
-            main()
+            cli.main()
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn("--control: not allowed with argument --subprocesses", stderr.getvalue())
+        self.assertIn(
+            "--control: not allowed with argument --subprocesses",
+            stderr.getvalue(),
+        )
 
     def test_cli_rejects_bad_uri(self):
         """An unsupported control URI scheme is rejected during validation."""
@@ -764,80 +768,70 @@ class ControlCLITests(unittest.TestCase):
             mock.patch("sys.stderr", io.StringIO()) as stderr,
             self.assertRaises(SystemExit) as cm,
         ):
-            main()
+            cli.main()
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("unsupported control URI scheme", stderr.getvalue())
 
-    @unittest.skipUnless(LiveStatsCollector is not None,
-                         "requires curses for --live")
-    def test_cli_accepts_control_with_live(self):
-        """--control and --live coexist after the mutex was dropped."""
-        argv = [
-            "profiling.sampling.cli",
-            "attach",
-            "--live",
-            "--control",
-            self.control_uri,
-            "123",
-        ]
-        with (
-            mock.patch("sys.argv", argv),
-            mock.patch("sys.stderr", io.StringIO()) as stderr,
-            mock.patch(
-                "profiling.sampling.cli._is_process_running", return_value=True
-            ),
-            mock.patch("profiling.sampling._control.ControlServer") as server,
-            mock.patch("profiling.sampling.cli._handle_live_attach") as live,
-        ):
-            main()
-        self.assertNotIn("incompatible with --live", stderr.getvalue())
-        live.assert_called_once()
-        (forwarded_args, forwarded_pid), _ = live.call_args
-        self.assertIs(forwarded_args.control_server, server.return_value)
-        self.assertEqual(forwarded_args.control, self.control_uri)
-        self.assertTrue(forwarded_args.live)
+    def check_control_forwarded(self, sampler, *options):
+        for command, target in (("attach", "123"), ("run", __file__)):
+            argv = ["profiler", command, "--control", self.control_uri,
+                    *options, target]
+            with (
+                self.subTest(command=command),
+                mock.patch("sys.argv", argv),
+                mock.patch("profiling.sampling._control.ControlServer") as cls,
+                mock.patch.object(
+                    cli, "_is_process_running", return_value=True
+                ),
+                mock.patch.object(cli, "_run_with_sync") as launch,
+                mock.patch.object(cli, "_handle_output"),
+                mock.patch.object(cli, sampler) as sample,
+            ):
+                launch.return_value.pid = 123
+                launch.return_value.stderr = None
+                cli.main()
+                cls.assert_called_once_with(self.control_uri)
+                sample.assert_called_once()
+                self.assertIs(
+                    sample.call_args.kwargs.get("control_server"),
+                    cls.return_value,
+                )
 
-    def test_cli_accepts_platform_transport(self):
-        argv = [
-            "profiling.sampling.cli", "attach", "--control", self.control_uri,
-            "123",
-        ]
-        with (
-            mock.patch("sys.argv", argv),
-            mock.patch("profiling.sampling._control.ControlServer"),
-            mock.patch(
-                "profiling.sampling.cli._is_process_running", return_value=True
-            ),
-            mock.patch("profiling.sampling.cli._handle_attach") as attach,
-        ):
-            main()
-        attach.assert_called_once()
+    def test_cli_forwards_control(self):
+        self.check_control_forwarded("sample")
+
+    @unittest.skipIf(cli.LiveStatsCollector is None, "requires curses")
+    def test_cli_forwards_control_with_live(self):
+        self.check_control_forwarded("sample_live", "--live")
 
     def test_cli_reports_control_errors_and_stops_server(self):
         argv = [
             "profiling.sampling.cli", "attach", "--control", self.control_uri,
             "123",
         ]
+
+        def poll(*args, control_server, **kwargs):
+            control_server.poll(0)
+
         for method in ("start", "poll", "stop"):
             with (
                 self.subTest(method=method),
                 mock.patch("sys.argv", argv),
-                mock.patch(
-                    "profiling.sampling.cli._is_process_running",
-                    return_value=True,
+                mock.patch.object(
+                    cli, "_is_process_running", return_value=True
                 ),
-                mock.patch("profiling.sampling.cli._create_collector"),
-                mock.patch("profiling.sampling.cli._handle_output"),
+                mock.patch.object(cli, "_create_collector"),
+                mock.patch.object(cli, "_handle_output"),
                 mock.patch("profiling.sampling._control.ControlServer") as cls,
-                mock.patch("profiling.sampling.cli.sample") as sample,
+                mock.patch.object(cli, "sample") as sample,
                 self.assertRaises(SystemExit) as cm,
             ):
                 server = cls.return_value
-                getattr(server, method).side_effect = ControlError(
+                getattr(server, method).side_effect = SamplingControlError(
                     "channel failed"
                 )
-                sample.side_effect = lambda *args, **kwargs: server.poll(0)
-                main()
+                sample.side_effect = poll
+                cli.main()
             self.assertEqual(cm.exception.code, "Error: channel failed")
             if method != "start":
                 server.stop.assert_called_once()
