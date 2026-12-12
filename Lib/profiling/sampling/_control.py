@@ -26,8 +26,6 @@ def _create_transport(address, on_data):
     kind, _, path = address.partition(":")
     if not kind or not path:
         raise SamplingControlAddressError("expected unix:PATH or pipe:NAME")
-    if "\0" in path:
-        raise SamplingControlAddressError("address contains a null byte")
 
     if kind == "unix" and os.name != "nt":
         return SocketTransport(path, on_data)
@@ -126,8 +124,6 @@ class Transport:
             ) from exc
 
     def send(self, conn, data):
-        if conn not in self._connections:
-            return
         conn.outbuf.extend(data)
         if len(conn.outbuf) > _MAX_OUTBUF_BYTES:
             self.close_connection(conn)

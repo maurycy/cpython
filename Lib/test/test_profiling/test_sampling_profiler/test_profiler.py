@@ -547,7 +547,7 @@ class TestSampleProfiler(unittest.TestCase):
         server.poll.assert_called_once()
         collector.cleanup_curses.assert_called_once()
 
-    def test_sample_polls_control_server_periodically(self):
+    def test_sample_continues_polling_control_server(self):
         server = self._fake_control_server()
 
         def poll(timeout):

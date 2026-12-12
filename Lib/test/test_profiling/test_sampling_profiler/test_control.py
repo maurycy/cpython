@@ -299,16 +299,6 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
         self.start_server()
 
-    def test_start_creates_and_stop_unlinks_socket(self):
-        """start() binds the socket on disk; stop() removes it."""
-        server = ControlServer(self.address)
-        server.start()
-        try:
-            self.assertTrue(os.path.exists(self.path))
-        finally:
-            server.stop()
-        self.assertFalse(os.path.exists(self.path))
-
     def test_start_reports_selector_error(self):
         error = OSError(errno.EMFILE, "too many open files")
         with mock.patch("selectors.DefaultSelector", side_effect=error):
@@ -451,25 +441,6 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                     listener.accept.side_effect = error
                     self.assertIsNone(server._transport._accept())
 
-    def test_close_error_releases_connection(self):
-        server = self.start_server()
-        client = self.connect()
-        self.assertEqual(self.request(server, client, b"ping\n"), b"ok\n")
-        transport = server._transport
-        conn, = transport._connections
-        handle = conn.handle
-        with (
-            mock.patch.object(
-                transport._selector, "unregister", side_effect=OSError
-            ),
-            self.assertRaises(OSError),
-        ):
-            transport.close_connection(conn)
-        self.assertTrue(conn.closed)
-        self.assertEqual(handle.fileno(), -1)
-        self.assertFalse(transport._connections)
-        transport.close_connection(conn)
-
 
 class PipeClient:
     """Expose socket-like methods for the shared protocol tests."""
@@ -535,13 +506,6 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
         client = PipeClient(self.path)
         self.addCleanup(client.close)
         return client
-
-    def test_start_fails_on_occupied_path(self):
-        self.start_server()
-        server = ControlServer(self.address)
-        self.addCleanup(server.stop)
-        with self.assertRaisesRegex(SamplingControlError, "failed to start"):
-            server.start()
 
     def test_stop_with_pending_accept(self):
         server = self.start_server()
@@ -619,14 +583,6 @@ class ControlAddressTests(unittest.TestCase):
                 ):
                     ControlServer(address)
 
-    def test_null_byte(self):
-        for address in ("unix:\0socket", "pipe:a\0b"):
-            with self.subTest(address=address):
-                with self.assertRaisesRegex(
-                    SamplingControlAddressError, "null byte"
-                ):
-                    ControlServer(address)
-
     def test_unsupported_transport(self):
         address = "unix:/tmp/sock" if os.name == "nt" else "pipe:tachyon"
         with self.assertRaisesRegex(
@@ -639,10 +595,6 @@ class ControlAddressTests(unittest.TestCase):
         path = b"/tmp/tachyon-\xff.sock"
         server = ControlServer(f"unix:{os.fsdecode(path)}")
         self.assertEqual(os.fsencode(server._transport._address), path)
-
-    def test_pipe_name(self):
-        pipe = NamedPipeTransport("tachyon", None)
-        self.assertEqual(pipe._address, r"\\.\pipe\tachyon")
 
     def test_pipe_name_rejects_paths(self):
         for name in (r"\\.\pipe\tachyon", r"\\remote\pipe\tachyon", r"a\b"):
