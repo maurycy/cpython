@@ -46,7 +46,7 @@ MIN_SAMPLES_FOR_TUI = 200
 # Maximum number of consecutive identical samples to keep before flushing.
 MAX_PENDING_SAMPLES = 8192
 
-# Limit polling overhead while sampling.
+# Avoid a system call for every sample at high sampling rates.
 _CONTROL_POLL_INTERVAL = 0.001
 
 # Check for keyboard input and target exit while sampling is idle.
@@ -145,9 +145,9 @@ class SampleProfiler:
         paused_time = 0
         paused_since = None
         next_control_poll = next_target_check = start_time
-        deadline = (
-            float("inf") if duration_sec is None else start_time + duration_sec
-        )
+        if duration_sec is None:
+            duration_sec = float("inf")
+        deadline = start_time + duration_sec
         last_sample_time = start_time
         realtime_update_interval = 1.0  # Update every second
         last_realtime_update = start_time
@@ -166,7 +166,7 @@ class SampleProfiler:
             collector.collect(prev_stack, timestamps_us=ts)
 
         try:
-            while duration_sec is None or running_time_sec < duration_sec:
+            while running_time_sec < duration_sec:
                 # Check if live collector wants to stop
                 if hasattr(collector, 'running') and not collector.running:
                     break
@@ -712,9 +712,9 @@ def sample_live(
                 stdscr.clear()
                 stdscr.refresh()
                 return
-            # Mark as finished and keep the TUI running until user presses 'q'
+            # Keep the final display open until the user presses 'q'
+            # or sends a quit command.
             collector.mark_finished()
-            # Keep processing input until user quits
             while collector.running and (
                 control_server is None or control_server.running
             ):

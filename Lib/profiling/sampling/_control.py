@@ -24,18 +24,14 @@ _PIPE_PREFIX = "\\\\.\\pipe\\"
 _PIPE_REJECT_REMOTE_CLIENTS = 0x8  # not exported by _winapi
 
 
-def parse_control_uri(uri, *, allowed_schemes=None):
-    if allowed_schemes is None:
-        allowed_schemes = ("pipe",) if os.name == "nt" else ("unix",)
+def parse_control_uri(uri):
     scheme, sep, path = uri.partition(":")
     if not sep:
         raise SamplingControlURIError("control URI must include a scheme")
 
-    if scheme not in allowed_schemes or scheme not in ("unix", "pipe"):
-        expected = ", ".join(allowed_schemes)
+    if scheme not in ("unix", "pipe"):
         raise SamplingControlURIError(
-            f"unsupported control URI scheme {scheme!r}; "
-            f"expected one of: {expected}"
+            f"unsupported control URI scheme {scheme!r}"
         )
     if not path:
         raise SamplingControlURIError("control URI path must not be empty")
@@ -66,13 +62,18 @@ def parse_control_uri(uri, *, allowed_schemes=None):
 
 def _create_transport(uri, on_data):
     scheme, address = parse_control_uri(uri)
+    expected = "pipe" if os.name == "nt" else "unix"
+    if scheme != expected:
+        raise SamplingControlURIError(
+            f"unsupported control URI scheme {scheme!r} "
+            f"(expected {expected!r} on this platform)"
+        )
     if scheme == "pipe":
         return NamedPipeTransport(address, on_data)
     return SocketTransport(address, on_data)
 
 
 _ACCEPT = sentinel("_ACCEPT")  # event source for the listener
-_EOF = sentinel("_EOF")  # read slot of a pipe client that went away
 
 
 class _Connection:
@@ -98,7 +99,8 @@ class Transport:
     None when a connection is not ready and raising OSError on failure.
     ``_wait`` reports ready connections or returns on timeout.
     ``_send`` arranges write notifications while data remains unsent.
-    We own the connection set and buffers. Subclasses own handles.
+    Transport manages connections and buffers. Subclasses handle
+    platform-specific I/O.
     """
 
     def __init__(self, address, on_data):
@@ -107,7 +109,7 @@ class Transport:
         self._connections = set()
 
     def _listen(self):
-        """Start accepting clients; raise OSError on failure."""
+        """Start accepting clients. Raise OSError on failure."""
         raise NotImplementedError
 
     def _close_server(self):
@@ -118,7 +120,7 @@ class Transport:
         raise NotImplementedError
 
     def _accept(self):
-        """Return a new _Connection, or None when there is none."""
+        """Return a new connection, or None if no client is waiting."""
         raise NotImplementedError
 
     def _recv(self, conn):
@@ -126,10 +128,10 @@ class Transport:
         raise NotImplementedError
 
     def _send(self, conn):
-        """Return the number of bytes consumed, or None if pending.
+        """Return the number of bytes sent, or None if still pending.
 
-        After None, preserve the unsent prefix of conn.outbuf
-        until the write completes. More bytes may be appended meanwhile.
+        The caller may append to conn.outbuf between calls, but must
+        leave the unsent prefix intact until the write completes.
         """
         raise NotImplementedError
 
@@ -230,11 +232,12 @@ class SocketTransport(Transport):
 
     def __init__(self, address, on_data):
         super().__init__(address, on_data)
-        self._selector = selectors.DefaultSelector()
+        self._selector = None
         self._listener = None
         self._created_stat = None
 
     def _listen(self):
+        self._selector = selectors.DefaultSelector()
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._cleanup_path = self._address
         if not os.path.isabs(self._address):
@@ -247,7 +250,8 @@ class SocketTransport(Transport):
         self._selector.register(self._listener, selectors.EVENT_READ, _ACCEPT)
 
     def _close_server(self):
-        self._selector.close()
+        if self._selector is not None:
+            self._selector.close()
         listener, self._listener = self._listener, None
         if listener is not None:
             listener.close()
@@ -291,7 +295,7 @@ class SocketTransport(Transport):
         except (BlockingIOError, InterruptedError):
             return None
         if not chunk and conn.outbuf:
-            # The peer closed its write half but can still read replies.
+            # The peer may still expect a reply after shutdown(SHUT_WR).
             conn.close_after_write = True
             self._selector.modify(conn.handle, selectors.EVENT_WRITE, conn)
             return None
@@ -375,7 +379,7 @@ class NamedPipeTransport(Transport):
     def _close_handle(handle, *operations):
         try:
             for operation in operations:
-                if operation is None or operation is _EOF:
+                if operation is None:
                     continue
                 try:
                     operation.cancel()
@@ -400,7 +404,7 @@ class NamedPipeTransport(Transport):
         if self._accept_op is not None:
             events.append(self._accept_op.event)
         for conn in self._connections:
-            if conn.read_op is _EOF:
+            if conn.read_op is None:
                 ready.append((conn, selectors.EVENT_READ))
             else:
                 events.append(conn.read_op.event)
@@ -409,10 +413,7 @@ class NamedPipeTransport(Transport):
         if not events:
             return ready
 
-        if ready or timeout is not None:
-            milliseconds = 0 if ready else max(0, int(timeout * 1000))
-        else:
-            milliseconds = _winapi.INFINITE
+        milliseconds = 0 if ready else max(0, int(timeout * 1000))
         result = _winapi.WaitForMultipleObjects(events, False, milliseconds)
         if result == _winapi.WAIT_TIMEOUT:
             return ready
@@ -421,7 +422,7 @@ class NamedPipeTransport(Transport):
             ready.append((_ACCEPT, selectors.EVENT_READ))
         for conn in self._connections:
             events = 0
-            if conn.read_op is not _EOF and self._completed(conn.read_op):
+            if conn.read_op is not None and self._completed(conn.read_op):
                 events |= selectors.EVENT_READ
             if conn.write_op is not None and self._completed(conn.write_op):
                 events |= selectors.EVENT_WRITE
@@ -435,7 +436,7 @@ class NamedPipeTransport(Transport):
             _, error = accept_op.GetOverlappedResult(False)
         except OSError:
             error = True
-        # Keep the old pipe open until the new listener owns the name.
+        # Keep the pipe name in use while creating the next instance.
         try:
             self._relisten()
         except BaseException:
@@ -455,26 +456,27 @@ class NamedPipeTransport(Transport):
                 conn.handle, _MAX_INBUF_BYTES, overlapped=True
             )
         except OSError:
-            op = _EOF
+            # Defer EOF until the next poll so we can process any
+            # data we just read.
+            op = None
         conn.read_op = op
 
     def _recv(self, conn):
         op = conn.read_op
-        if op is _EOF:
+        if op is None:
             return b""
-        if not self._completed(op):
-            return None
         _, error = op.GetOverlappedResult(False)
         if error:
             raise OSError(error, "pipe read failed")
         self._arm_read(conn)
-        # An empty read is not EOF. Disconnects raise ERROR_BROKEN_PIPE.
+        # A zero-byte write can complete a read without signaling EOF.
         return op.getbuffer() or None
 
     def _send(self, conn):
         op = conn.write_op
         if op is None:
-            # WriteFile needs the buffer until the write completes.
+            # Copy the buffer because more replies can arrive while
+            # the overlapped write is pending.
             op, error = _winapi.WriteFile(
                 conn.handle, bytes(conn.outbuf), overlapped=True
             )
@@ -535,7 +537,7 @@ class ControlServer:
     def poll(self, timeout):
         if self._quit_deadline is not None:
             remaining = max(0, self._quit_deadline - time.monotonic())
-            timeout = remaining if timeout is None else min(timeout, remaining)
+            timeout = min(timeout, remaining)
         self._transport.poll(timeout)
         if self._quit_connection is not None:
             if time.monotonic() >= self._quit_deadline:

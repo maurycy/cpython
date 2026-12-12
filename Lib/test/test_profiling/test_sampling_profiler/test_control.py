@@ -123,7 +123,8 @@ class ControlServerTests:
                 continue
             self.assertEqual(chunk, b"")
             self.assertFalse(server.running)
-            self.assertTrue(server.enabled)  # Ignore commands after quit.
+            # Ignore commands pipelined after quit on this connection.
+            self.assertTrue(server.enabled)
             return
         self.fail("server did not close the connection after quit")
 
@@ -328,6 +329,18 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
             self.assertTrue(os.path.exists(self.path))
         finally:
             server.stop()
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_start_reports_selector_error(self):
+        error = OSError(errno.EMFILE, "too many open files")
+        with mock.patch("selectors.DefaultSelector", side_effect=error):
+            server = ControlServer(self.uri)
+            self.addCleanup(server.stop)
+            with self.assertRaisesRegex(
+                SamplingControlError, "failed to start"
+            ) as cm:
+                server.start()
+        self.assertIs(cm.exception.__cause__, error)
         self.assertFalse(os.path.exists(self.path))
 
     def test_start_fails_on_occupied_path(self):
@@ -631,16 +644,11 @@ class ControlURITests(unittest.TestCase):
         )
         for uri, path in cases:
             with self.subTest(uri=uri):
-                self.assertEqual(
-                    parse_control_uri(uri, allowed_schemes=("unix",)),
-                    ("unix", path),
-                )
+                self.assertEqual(parse_control_uri(uri), ("unix", path))
 
     @unittest.skipIf(os.name == "nt", "Unix byte paths")
     def test_parse_control_uri_preserves_path_bytes(self):
-        scheme, path = parse_control_uri(
-            "unix:///tmp/a%FF", allowed_schemes=("unix",)
-        )
+        scheme, path = parse_control_uri("unix:///tmp/a%FF")
         self.assertEqual(scheme, "unix")
         self.assertEqual(os.fsencode(path), b"/tmp/a\xff")
 
@@ -653,7 +661,7 @@ class ControlURITests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     SamplingControlURIError, "control unix"
                 ):
-                    parse_control_uri(uri, allowed_schemes=("unix",))
+                    parse_control_uri(uri)
 
     def test_parse_control_uri_rejects_query_and_fragment(self):
         for suffix in ("?", "#", "?a=b", "#fragment"):
@@ -661,9 +669,7 @@ class ControlURITests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     SamplingControlURIError, "query and fragment"
                 ):
-                    parse_control_uri(
-                        "unix:///tmp/x" + suffix, allowed_schemes=("unix",)
-                    )
+                    parse_control_uri("unix:///tmp/x" + suffix)
 
     def test_parse_control_uri_rejects_invalids(self):
         cases = [
@@ -675,15 +681,13 @@ class ControlURITests(unittest.TestCase):
         for uri, expected in cases:
             with self.subTest(uri=uri):
                 with self.assertRaisesRegex(SamplingControlURIError, expected):
-                    parse_control_uri(uri, allowed_schemes=("unix",))
+                    parse_control_uri(uri)
 
     def test_parse_control_uri_valid_pipe(self):
         for path in (r"\\.\pipe\tachyon", r"\\.\pipe\tachyon?a#b%20"):
             with self.subTest(path=path):
                 self.assertEqual(
-                    parse_control_uri(
-                        f"pipe:{path}", allowed_schemes=("pipe",)
-                    ),
+                    parse_control_uri(f"pipe:{path}"),
                     ("pipe", path),
                 )
 
@@ -693,26 +697,15 @@ class ControlURITests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     SamplingControlURIError, "control pipe path"
                 ):
-                    parse_control_uri(
-                        f"pipe:{path}", allowed_schemes=("pipe",)
-                    )
+                    parse_control_uri(f"pipe:{path}")
 
-    def test_platform_schemes(self):
-        cases = (
-            ("posix", "unix:///tmp/tachyon.sock", r"pipe:\\.\pipe\tachyon"),
-            ("nt", r"pipe:\\.\pipe\tachyon", "unix:///tmp/tachyon.sock"),
-        )
-        for platform, supported, unsupported in cases:
-            with (
-                self.subTest(platform=platform),
-                mock.patch("profiling.sampling._control.os.name", platform),
-            ):
-                parse_control_uri(supported)
-                for uri in ("tcp://127.0.0.1:9000", unsupported):
-                    with self.assertRaisesRegex(
-                        SamplingControlURIError, "unsupported"
-                    ):
-                        parse_control_uri(uri)
+    def test_factory_rejects_unsupported_transport(self):
+        if os.name == "nt":
+            uri = "unix:///tmp/tachyon.sock"
+        else:
+            uri = r"pipe:\\.\pipe\tachyon"
+        with self.assertRaisesRegex(SamplingControlURIError, "unsupported"):
+            ControlServer(uri)
 
     def test_factory_selects_transport(self):
         if os.name == "nt":

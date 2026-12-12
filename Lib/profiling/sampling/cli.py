@@ -259,7 +259,7 @@ def _wait_for_ready_signal(sync_sock, process, timeout):
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise socket.timeout("timed out")
+                raise TimeoutError("timed out")
 
             if not sel.select(timeout=min(0.1, remaining)):
                 continue
@@ -316,7 +316,7 @@ def _run_with_sync(original_cmd, suppress_output=False):
 
         try:
             _wait_for_ready_signal(sync_sock, process, _SYNC_TIMEOUT_SEC)
-        except (socket.timeout, SystemExit) as exc:
+        except (TimeoutError, SystemExit) as exc:
             # Stop the child on timeout or SIGTERM during startup.
             if process.poll() is None:
                 process.terminate()
@@ -1033,8 +1033,6 @@ def main():
     locale.setlocale(locale.LC_ALL, "")
     try:
         _main()
-    except SamplingControlError as exc:
-        sys.exit(f"Error: {exc}")
     finally:
         locale.setlocale(locale.LC_ALL, old_locale)
 
@@ -1197,6 +1195,8 @@ Examples:
             handler(args)
     except SamplingControlURIError as exc:
         parser.error(str(exc))
+    except SamplingControlError as exc:
+        sys.exit(f"Error: {exc}")
 
 
 def _handle_attach(args):
