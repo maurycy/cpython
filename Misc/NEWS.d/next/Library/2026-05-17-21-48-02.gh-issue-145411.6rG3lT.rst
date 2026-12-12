@@ -1,0 +1,4 @@
+Add a ``--control`` option to the ``run`` and ``attach`` commands of
+:mod:`profiling.sampling` (Tachyon). Clients can pause, resume, and stop
+sampling or query the profiler's status over a Unix domain socket on Unix
+or a named pipe on Windows. Patch by Maurycy Pawłowski-Wieroński.
