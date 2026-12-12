@@ -4,6 +4,7 @@ import os
 import selectors
 import signal
 import socket
+import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -104,9 +105,10 @@ class Transport:
             ) from exc
 
     def stop(self):
-        for conn in list(self._connections):
-            self.close_connection(conn)
-        self._close_server()
+        with ExitStack() as stack:
+            stack.callback(self._close_server)
+            for conn in self._connections:
+                stack.callback(self.close_connection, conn)
 
     def poll(self, timeout):
         try:
@@ -489,18 +491,40 @@ class ControlServer:
         self._transport.start()
 
     def stop(self):
-        self._transport.stop()
+        if self._transport is None:
+            return
+        try:
+            self._transport.stop()
+        except (OSError, SamplingControlError) as exc:
+            print(f"Warning: {exc}", file=sys.stderr)
 
     def poll(self, timeout):
+        if self._transport is None:
+            # The sampler also uses poll() to wait for the next sample.
+            if timeout:
+                time.sleep(timeout)
+            return
+
         if self._quit_deadline is not None:
             remaining = max(0, self._quit_deadline - time.monotonic())
             timeout = min(timeout, remaining)
-        self._transport.poll(timeout)
-        if self._quit_connection is not None:
-            if time.monotonic() >= self._quit_deadline:
-                self._transport.close_connection(self._quit_connection)
-            if self._quit_connection.closed:
+        try:
+            self._transport.poll(timeout)
+            if self._quit_connection is not None:
+                if time.monotonic() >= self._quit_deadline:
+                    self._transport.close_connection(self._quit_connection)
+                if self._quit_connection.closed:
+                    self.running = False
+        except (OSError, SamplingControlError) as exc:
+            self.stop()
+            self._transport = None
+            # A paused session can no longer receive an enable command.
+            if not self.enabled or self._quit_connection is not None:
                 self.running = False
+                action = "Stopping sampling."
+            else:
+                action = "Sampling will continue without the control channel."
+            print(f"Warning: {exc}. {action}", file=sys.stderr)
 
     def _process_input(self, conn, chunk):
         conn.inbuf.extend(chunk)

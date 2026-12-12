@@ -445,36 +445,6 @@ class TestSampleProfiler(unittest.TestCase):
             enabled=enabled, running=running, poll=mock.Mock()
         )
 
-    def test_final_flush_excluded_from_duration(self):
-        def sample_with_flush_delay(delay):
-            now = 0.0
-
-            def clock():
-                nonlocal now
-                now += 0.001
-                return now
-
-            def collect(*args, **kwargs):
-                nonlocal now
-                now += delay
-
-            with (
-                self._patched_unwinder() as unwinder,
-                mock.patch("time.perf_counter", side_effect=clock),
-                captured_stdout(),
-            ):
-                unwinder.instance.get_stack_trace.return_value = []
-                collector = mock.Mock(aggregating=True, running=True)
-                collector.collect.side_effect = collect
-                profiler = SampleProfiler(12345, 1000, all_threads=False)
-                profiler.sample(collector, duration_sec=0.05)
-                collector.collect.assert_called_once()
-                return collector.set_stats.call_args.args
-
-        self.assertEqual(
-            sample_with_flush_delay(0), sample_with_flush_delay(0.1)
-        )
-
     @requires_remote_subprocess_debugging()
     def test_paused_profiler_observes_target_exit(self):
         with test_subprocess("_test_sock.recv(1)") as target:

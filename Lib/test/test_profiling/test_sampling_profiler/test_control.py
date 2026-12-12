@@ -14,12 +14,12 @@ from pathlib import Path
 from unittest import mock
 
 from test.support import (
-    SHORT_TIMEOUT, busy_retry, captured_stderr, os_helper,
+    SHORT_TIMEOUT, busy_retry, captured_stderr, captured_stdout, os_helper,
     requires_subprocess, socket_helper,
 )
 
 try:
-    from profiling.sampling import cli
+    from profiling.sampling import _control, cli
     from profiling.sampling._control import (
         ControlServer,
         NamedPipeTransport,
@@ -34,6 +34,8 @@ except ImportError:
     raise unittest.SkipTest(
         "Test only runs when profiling.sampling is available"
     )
+
+from .mocks import MockFrameInfo, MockInterpreterInfo, MockThreadInfo
 
 
 if os.name == "nt":
@@ -328,11 +330,10 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                 "profiling.sampling._control.os.unlink",
                 side_effect=PermissionError,
             ),
-            self.assertRaisesRegex(
-                SamplingControlError, "failed to remove control socket"
-            ),
+            captured_stderr() as stderr,
         ):
             server.stop()
+        self.assertIn("failed to remove control socket", stderr.getvalue())
 
     def test_close_server_preserves_replaced_path(self):
         """stop() leaves a replacement file at the same path intact."""
@@ -405,31 +406,35 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
                     self.assertTrue(conn.closed)
                 server.stop()
 
-    def test_poll_reports_wait_error(self):
+    def test_wait_failure_stops_paused_session(self):
         server = self.start_server()
+        client = self.connect()
+        self.assertEqual(self.request(server, client, b"disable\n"), b"ok\n")
         error = OSError(errno.EBADF, "bad descriptor")
         with (
             mock.patch.object(
                 server._transport._selector, "select", side_effect=error
             ),
-            self.assertRaisesRegex(
-                SamplingControlError, "control socket failed"
-            ) as cm,
+            captured_stderr() as stderr,
         ):
             server.poll(timeout=0)
-        self.assertIs(cm.exception.__cause__, error)
+        self.assertIn("control socket failed", stderr.getvalue())
+        self.assertFalse(server.running)
+        self.assertFalse(server.enabled)
 
-    def test_poll_reports_accept_error(self):
+    def test_accept_failure_keeps_sampling(self):
         server = self.start_server()
         self.connect()
-        with mock.patch.object(server._transport, "_listener") as listener:
-            listener.accept.side_effect = OSError(
-                errno.EMFILE, "too many files"
-            )
-            with self.assertRaisesRegex(
-                SamplingControlError, "control socket failed"
-            ):
-                server.poll(timeout=SHORT_TIMEOUT)
+        error = OSError(errno.EMFILE, "too many files")
+        with (
+            mock.patch.object(server._transport, "_accept", side_effect=error),
+            captured_stderr() as stderr,
+        ):
+            server.poll(timeout=SHORT_TIMEOUT)
+            server.poll(timeout=0)
+        self.assertEqual(stderr.getvalue().count("control socket failed"), 1)
+        self.assertTrue(server.running)
+        self.assertFalse(os.path.exists(self.path))
 
     def test_accept_ignores_transient_errors(self):
         server = self.start_server()
@@ -554,7 +559,8 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
     def test_relisten_failure_closes_both_pipe_handles(self):
         server = self.start_server()
         self.connect()
-        handle = server._transport._listener
+        transport = server._transport
+        handle = transport._listener
         error = OSError("access denied")
         error.winerror = _winapi.ERROR_ACCESS_DENIED
         with (
@@ -562,16 +568,15 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
             mock.patch.object(
                 _winapi, "CloseHandle", wraps=_winapi.CloseHandle
             ) as close,
-            self.assertRaisesRegex(
-                SamplingControlError, "control pipe failed"
-            ) as cm,
+            captured_stderr() as stderr,
         ):
             server.poll(timeout=SHORT_TIMEOUT)
-        self.assertIs(cm.exception.__cause__, error)
+        self.assertIn("control pipe failed", stderr.getvalue())
+        self.assertTrue(server.running)
         self.assertEqual(close.call_count, 2)
         self.assertEqual(close.call_args, mock.call(handle))
-        self.assertIsNone(server._transport._listener)
-        self.assertFalse(server._transport._connections)
+        self.assertIsNone(transport._listener)
+        self.assertFalse(transport._connections)
 
 
 class ControlAddressTests(unittest.TestCase):
@@ -662,37 +667,29 @@ class ControlCLITests(unittest.TestCase):
     def test_cli_forwards_control_with_live(self):
         self.check_control_forwarded("sample_live", "--live")
 
-    def test_cli_reports_control_errors_and_stops_server(self):
-        argv = [
-            "profiling.sampling.cli", "attach", "--control", self.address,
-            "123",
-        ]
-
-        def poll(*args, control_server, **kwargs):
-            control_server.poll(0)
-
-        for method in ("start", "poll", "stop"):
-            with (
-                self.subTest(method=method),
-                mock.patch("sys.argv", argv),
-                mock.patch.object(
-                    cli, "_is_process_running", return_value=True
-                ),
-                mock.patch.object(cli, "_create_collector"),
-                mock.patch.object(cli, "_handle_output"),
-                mock.patch("profiling.sampling._control.ControlServer") as cls,
-                mock.patch.object(cli, "sample") as sample,
-                self.assertRaises(SystemExit) as cm,
-            ):
-                server = cls.return_value
-                getattr(server, method).side_effect = SamplingControlError(
-                    "channel failed"
-                )
-                sample.side_effect = poll
-                cli.main()
-            self.assertEqual(cm.exception.code, "Error: channel failed")
-            if method != "start":
-                server.stop.assert_called_once()
+    def test_cli_saves_profile_after_control_failure(self):
+        frame = MockFrameInfo("script.py", 10, "work")
+        stack = [MockInterpreterInfo(0, [MockThreadInfo(1, [frame])])]
+        argv = ["profiler", "attach", "--control", self.address,
+                "--collapsed", "-o", "profile.txt", str(os.getpid())]
+        with (
+            os_helper.temp_cwd(),
+            mock.patch("sys.argv", argv),
+            mock.patch("_remote_debugging.RemoteUnwinder") as unwinder,
+            mock.patch.object(_control, "_create_transport") as create,
+            captured_stdout(),
+            captured_stderr() as stderr,
+        ):
+            unwinder.return_value.get_stack_trace.side_effect = [
+                stack, ProcessLookupError,
+            ]
+            transport = create.return_value
+            transport.poll.side_effect = SamplingControlError("channel failed")
+            cli.main()
+            profile = Path("profile.txt").read_text(encoding="utf-8")
+        self.assertIn("channel failed", stderr.getvalue())
+        self.assertIn("script.py:work:10", profile)
+        transport.stop.assert_called_once()
 
 
 if __name__ == "__main__":
