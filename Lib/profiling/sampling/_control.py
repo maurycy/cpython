@@ -123,8 +123,12 @@ class Transport:
         """Return bytes, b"" at EOF, or None when nothing is ready."""
         raise NotImplementedError
 
-    def _send(self, conn, data):
-        """Return the number of bytes taken, None when the handle is busy."""
+    def _send(self, conn):
+        """Return the number of bytes consumed, or None if pending.
+
+        After None, preserve the unsent prefix of conn.outbuf
+        until the write completes. More bytes may be appended meanwhile.
+        """
         raise NotImplementedError
 
     def _close(self, conn):
@@ -202,18 +206,18 @@ class Transport:
     def _flush(self, conn):
         while conn.outbuf:
             try:
-                sent = self._send(conn, conn.outbuf)
+                sent = self._send(conn)
             except OSError:
                 self.close_connection(conn)
                 return
             if sent is None:
-                break
+                return
             if sent == 0:
                 self.close_connection(conn)
                 return
             del conn.outbuf[:sent]
 
-        if not conn.outbuf and conn.close_after_write:
+        if conn.close_after_write:
             self.close_connection(conn)
 
 
@@ -249,10 +253,7 @@ class SocketTransport(Transport):
             return
         try:
             current_stat = os.lstat(self._cleanup_path)
-            if (current_stat.st_ino, current_stat.st_dev) == (
-                created_stat.st_ino,
-                created_stat.st_dev,
-            ):
+            if os.path.samestat(current_stat, created_stat):
                 os.unlink(self._cleanup_path)
         except FileNotFoundError:
             pass
@@ -291,15 +292,15 @@ class SocketTransport(Transport):
             return None
         return chunk
 
-    def _send(self, conn, data):
+    def _send(self, conn):
         try:
-            sent = conn.handle.send(data)
+            sent = conn.handle.send(conn.outbuf)
         except (BlockingIOError, InterruptedError):
             sent = None
 
         if conn.close_after_write:
             events = selectors.EVENT_WRITE
-        elif sent is None or sent < len(data):
+        elif sent is None or sent < len(conn.outbuf):
             events = selectors.EVENT_READ | selectors.EVENT_WRITE
         else:
             events = selectors.EVENT_READ
@@ -465,19 +466,17 @@ class NamedPipeTransport(Transport):
         # Disconnects raise ERROR_BROKEN_PIPE, so an empty read is not EOF.
         return op.getbuffer() or None
 
-    def _send(self, conn, data):
+    def _send(self, conn):
         op = conn.write_op
         if op is None:
             # WriteFile keeps a reference to the buffer until it completes.
             op, error = _winapi.WriteFile(
-                conn.handle, bytes(data), overlapped=True
+                conn.handle, bytes(conn.outbuf), overlapped=True
             )
             if error:
                 conn.write_op = op
                 return None
-            sent, _ = op.GetOverlappedResult(False)
-            return sent
-        if not self._completed(op):
+        elif not self._completed(op):
             return None
         conn.write_op = None
         sent, error = op.GetOverlappedResult(False)
@@ -552,28 +551,23 @@ class ControlServer:
 
     def _dispatch(self, conn, command):
         """Handle one command; return False once the conversation is over."""
-        quit = False
         match command:
-            case "enable":
-                self.enabled = True
-                reply = "ok\n"
-            case "disable":
-                self.enabled = False
-                reply = "ok\n"
-            case "ping":
-                reply = "ok\n"
+            case "enable" | "disable":
+                self.enabled = command == "enable"
+                reply = b"ok\n"
+            case "ping" | "quit":
+                reply = b"ok\n"
             case "status":
-                reply = f"ok enabled={self.enabled}\n"
-            case "quit":
-                quit = True
-                reply = "ok\n"
+                reply = f"ok enabled={self.enabled}\n".encode("ascii")
             case _:
-                reply = "err unknown_command\n"
+                reply = b"err unknown_command\n"
 
-        self._transport.send(conn, reply.encode("ascii"))
-        if quit:
-            if self._quit_connection is None:
-                self._quit_connection = conn
-                self._quit_deadline = time.monotonic() + _QUIT_TIMEOUT
-            self._transport.close_connection(conn, after_flush=True)
-        return not conn.closed and not quit
+        self._transport.send(conn, reply)
+        if command != "quit":
+            return not conn.closed
+
+        if self._quit_connection is None:
+            self._quit_connection = conn
+            self._quit_deadline = time.monotonic() + _QUIT_TIMEOUT
+        self._transport.close_connection(conn, after_flush=True)
+        return False
