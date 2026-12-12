@@ -1,7 +1,6 @@
 """Tests for the sampling profiler control transports."""
 
 import errno
-import io
 import os
 import selectors
 import signal
@@ -9,12 +8,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from test.support import (
-    SHORT_TIMEOUT, busy_retry, os_helper, requires_subprocess, socket_helper,
+    SHORT_TIMEOUT, busy_retry, captured_stderr, os_helper,
+    requires_subprocess, socket_helper,
 )
 
 try:
@@ -255,11 +256,8 @@ class ControlServerTests:
                 if server._quit_connection is not None:
                     break
             self.assertTrue(server.running)
-            with mock.patch(
-                "profiling.sampling._control.time.monotonic",
-                return_value=server._quit_deadline + 1,
-            ):
-                server.poll(timeout=0)
+            server._quit_deadline = time.monotonic()
+            server.poll(timeout=0)
         self.assertFalse(server.running)
         self.assertTrue(server._quit_connection.closed)
         self.assertFalse(server._transport._connections)
@@ -658,44 +656,27 @@ class ControlAddressTests(unittest.TestCase):
 class ControlCLITests(unittest.TestCase):
     address = "pipe:tachyon" if os.name == "nt" else "unix:/tmp/ignored.sock"
 
-    def test_cli_rejects_control_with_subprocesses(self):
-        """--control and --subprocesses are mutually exclusive."""
-        argv = [
-            "profiling.sampling.cli",
-            "attach",
-            "--subprocesses",
-            "--control",
-            self.address,
-            "123",
-        ]
+    def assert_cli_error(self, message, *args):
         with (
-            mock.patch("sys.argv", argv),
-            mock.patch("sys.stderr", io.StringIO()) as stderr,
+            mock.patch("sys.argv", ["profiler", *args]),
+            captured_stderr() as stderr,
             self.assertRaises(SystemExit) as cm,
         ):
             cli.main()
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn(
+        self.assertIn(message, stderr.getvalue())
+
+    def test_cli_rejects_control_with_subprocesses(self):
+        self.assert_cli_error(
             "--control: not allowed with argument --subprocesses",
-            stderr.getvalue(),
+            "attach", "--subprocesses", "--control", self.address, "123",
         )
 
     def test_cli_rejects_bad_address(self):
-        argv = [
-            "profiling.sampling.cli",
-            "attach",
-            "--control",
-            "fifo:/tmp/x",
-            "123",
-        ]
-        with (
-            mock.patch("sys.argv", argv),
-            mock.patch("sys.stderr", io.StringIO()) as stderr,
-            self.assertRaises(SystemExit) as cm,
-        ):
-            cli.main()
-        self.assertEqual(cm.exception.code, 2)
-        self.assertIn("--control: unsupported transport", stderr.getvalue())
+        self.assert_cli_error(
+            "--control: unsupported transport",
+            "attach", "--control", "fifo:/tmp/x", "123",
+        )
 
     def check_control_forwarded(self, sampler, *options):
         for command, target in (("attach", "123"), ("run", __file__)):

@@ -116,10 +116,9 @@ class Transport:
                 if conn is _ACCEPT:
                     self._accept_connection()
                     continue
-                if events & selectors.EVENT_READ and conn in self._connections:
+                if events & selectors.EVENT_READ and not conn.closed:
                     self._read(conn)
-                if (events & selectors.EVENT_WRITE
-                        and conn in self._connections):
+                if events & selectors.EVENT_WRITE and not conn.closed:
                     self._flush(conn)
         except OSError as exc:
             raise SamplingControlError(

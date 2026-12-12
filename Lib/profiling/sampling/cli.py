@@ -247,6 +247,18 @@ def _check_process_died(process):
     raise RuntimeError(f"Process exited with code {process.returncode}")
 
 
+def _terminate_process(process):
+    if process.poll() is not None:
+        return
+
+    process.terminate()
+    try:
+        process.wait(timeout=_PROCESS_KILL_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def _wait_for_ready_signal(sync_sock, process, timeout):
     """Wait for the ready signal from the subprocess, checking for early death."""
     deadline = time.monotonic() + timeout
@@ -317,14 +329,7 @@ def _run_with_sync(original_cmd, suppress_output=False):
         try:
             _wait_for_ready_signal(sync_sock, process, _SYNC_TIMEOUT_SEC)
         except (TimeoutError, SystemExit) as exc:
-            # Stop the child on timeout or SIGTERM during startup.
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=_PROCESS_KILL_TIMEOUT_SEC)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            _terminate_process(process)
             if isinstance(exc, SystemExit):
                 raise
             raise RuntimeError(
@@ -1356,15 +1361,7 @@ def _handle_run(args):
             )
             _handle_output(collector, args, process.pid, mode)
         finally:
-            # Terminate the main subprocess - child profilers finish when their
-            # target processes exit
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=_PROCESS_KILL_TIMEOUT_SEC)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            _terminate_process(process)
 
 
 def _handle_live_attach(args, pid):
@@ -1451,18 +1448,7 @@ def _handle_live_run(args):
             control_server=args.control_server,
         )
     finally:
-        # Clean up the subprocess and get any error output
-        returncode = process.poll()
-        if returncode is None:
-            # Process still running - terminate it
-            process.terminate()
-            try:
-                process.wait(timeout=_PROCESS_KILL_TIMEOUT_SEC)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        # Ensure process is fully terminated
-        process.wait()
-        # Read any stderr output (tracebacks, errors, etc.)
+        _terminate_process(process)
         if process.stderr:
             with process.stderr:
                 try:

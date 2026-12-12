@@ -22,8 +22,8 @@ except ImportError:
     )
 
 from test.support import (
-    SHORT_TIMEOUT, force_colorized, force_not_colorized_test_class,
-    requires_remote_subprocess_debugging,
+    SHORT_TIMEOUT, captured_stdout, force_colorized,
+    force_not_colorized_test_class, requires_remote_subprocess_debugging,
 )
 
 from .helpers import test_subprocess
@@ -461,7 +461,7 @@ class TestSampleProfiler(unittest.TestCase):
             with (
                 self._patched_unwinder() as unwinder,
                 mock.patch("time.perf_counter", side_effect=clock),
-                contextlib.redirect_stdout(io.StringIO()),
+                captured_stdout(),
             ):
                 unwinder.instance.get_stack_trace.return_value = []
                 collector = mock.Mock(aggregating=True, running=True)
@@ -486,7 +486,7 @@ class TestSampleProfiler(unittest.TestCase):
             collector = mock.Mock()
             # Let the sampler detect the exit before reaping the target.
             target.socket.shutdown(socket.SHUT_WR)
-            with contextlib.redirect_stdout(io.StringIO()):
+            with captured_stdout():
                 profiler.sample(
                     collector, duration_sec=SHORT_TIMEOUT,
                     control_server=server,
@@ -557,7 +557,7 @@ class TestSampleProfiler(unittest.TestCase):
         server.poll.side_effect = poll
         with (
             self._patched_unwinder() as unwinder,
-            contextlib.redirect_stdout(io.StringIO()),
+            captured_stdout(),
         ):
             unwinder.instance.get_stack_trace.return_value = []
             profiler = SampleProfiler(12345, 1000, all_threads=False)
@@ -570,7 +570,7 @@ class TestSampleProfiler(unittest.TestCase):
         server = self._fake_control_server(running=False)
         with (
             self._patched_unwinder() as unwinder,
-            contextlib.redirect_stdout(io.StringIO()),
+            captured_stdout(),
         ):
             profiler = SampleProfiler(12345, 1000, all_threads=False)
             profiler.sample(
@@ -598,7 +598,7 @@ class TestSampleProfiler(unittest.TestCase):
             mock.patch(
                 "_remote_debugging.is_python_process", return_value=True
             ),
-            contextlib.redirect_stdout(io.StringIO()),
+            captured_stdout(),
         ):
             stack = mock.sentinel.stack
             unwinder.instance.get_stack_trace.return_value = stack

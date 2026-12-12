@@ -29,6 +29,7 @@ except ImportError:
 from test.support import (
     requires_remote_subprocess_debugging,
     SHORT_TIMEOUT,
+    captured_stdout,
     os_helper,
     socket_helper,
 )
@@ -962,10 +963,6 @@ class TestDeepGeneratorFrameCache(unittest.TestCase):
 
 @requires_remote_subprocess_debugging()
 @socket_helper.skip_unless_bind_unix_socket
-@unittest.skipIf(
-    sys.platform == "darwin" and os.geteuid() != 0,
-    "macOS profiling requires elevated permissions",
-)
 class TestControlSocketIntegration(unittest.TestCase):
     """Test the --control socket with an in-process sampler."""
 
@@ -990,7 +987,7 @@ _test_sock.recv(1)
 """
         collector = PstatsCollector(sample_interval_usec=1000, skip_idle=False)
         with test_subprocess(script) as target:
-            with contextlib.redirect_stdout(io.StringIO()):
+            with captured_stdout():
                 profiling.sampling.sample.sample(
                     target.process.pid, collector, duration_sec=SHORT_TIMEOUT,
                     control_server=server,
