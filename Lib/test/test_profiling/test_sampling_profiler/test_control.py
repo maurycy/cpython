@@ -13,7 +13,6 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.parse import quote
 
 from test.support import (
     SHORT_TIMEOUT, os_helper, requires_subprocess, socket_helper,
@@ -24,14 +23,12 @@ try:
     from profiling.sampling._control import (
         ControlServer,
         NamedPipeTransport,
-        SocketTransport,
         _MAX_CONNECTIONS,
         _MAX_INBUF_BYTES,
         _MAX_OUTBUF_BYTES,
-        parse_control_uri,
     )
     from profiling.sampling.errors import (
-        SamplingControlError, SamplingControlURIError,
+        SamplingControlError, SamplingControlAddressError,
     )
 except ImportError:
     raise unittest.SkipTest(
@@ -47,7 +44,7 @@ class ControlServerTests:
     """Run the same protocol tests against each transport."""
 
     def start_server(self):
-        server = ControlServer(self.uri)
+        server = ControlServer(self.address)
         self.addCleanup(server.stop)
         server.start()
         return server
@@ -81,7 +78,7 @@ class ControlServerTests:
             cases = (("attach", str(os.getpid())), ("run", str(script)))
             for command, target in cases:
                 argv = ["profiler", command, "--binary", "-o", str(output),
-                        "--control", self.uri, target]
+                        "--control", self.address, target]
                 with (
                     self.subTest(command=command),
                     mock.patch("sys.argv", argv),
@@ -290,7 +287,7 @@ class ControlServerTests:
 class UnixControlServerTests(ControlServerTests, unittest.TestCase):
     def setUp(self):
         self.path = socket_helper.create_unix_domain_name()
-        self.uri = f"unix:{quote(os.fsencode(self.path))}"
+        self.address = f"unix:{self.path}"
         self.addCleanup(os_helper.unlink, self.path)
 
     def connect(self):
@@ -315,7 +312,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
             "with open_control(sys.argv[1]):\n"
             "    signal.raise_signal(signal.SIGTERM)\n"
         )
-        proc = subprocess.run([sys.executable, "-c", code, self.uri],
+        proc = subprocess.run([sys.executable, "-c", code, self.address],
                               timeout=SHORT_TIMEOUT)
         self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
         self.assertFalse(os.path.exists(self.path))
@@ -323,7 +320,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
 
     def test_start_creates_and_stop_unlinks_socket(self):
         """start() binds the socket on disk; stop() removes it."""
-        server = ControlServer(self.uri)
+        server = ControlServer(self.address)
         server.start()
         try:
             self.assertTrue(os.path.exists(self.path))
@@ -334,7 +331,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
     def test_start_reports_selector_error(self):
         error = OSError(errno.EMFILE, "too many open files")
         with mock.patch("selectors.DefaultSelector", side_effect=error):
-            server = ControlServer(self.uri)
+            server = ControlServer(self.address)
             self.addCleanup(server.stop)
             with self.assertRaisesRegex(
                 SamplingControlError, "failed to start"
@@ -348,7 +345,7 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
         socket_helper.bind_unix_socket(squatter, self.path)
         self.addCleanup(squatter.close)
         with self.assertRaisesRegex(SamplingControlError, "failed to start"):
-            server = ControlServer(self.uri)
+            server = ControlServer(self.address)
             self.addCleanup(server.stop)
             server.start()
         self.assertIsNone(server._transport._selector.get_map())
@@ -376,9 +373,9 @@ class UnixControlServerTests(ControlServerTests, unittest.TestCase):
         server.stop()
         self.assertTrue(os.path.exists(self.path))
 
-    def test_percent_encoded_socket_path(self):
-        self.path += "?a#b%20"
-        self.uri = f"unix:{quote(os.fsencode(self.path))}"
+    def test_literal_socket_path(self):
+        self.path += ":a?b#c%20"
+        self.address = f"unix:{self.path}"
         self.addCleanup(os_helper.unlink, self.path)
         server = self.start_server()
         self.assertTrue(os.path.exists(self.path))
@@ -551,7 +548,7 @@ class PipeClient:
 class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
     def setUp(self):
         self.path = rf"\\.\pipe\{os_helper.TESTFN}"
-        self.uri = f"pipe:{self.path}"
+        self.address = f"pipe:{os_helper.TESTFN}"
 
     def connect(self):
         client = PipeClient(self.path)
@@ -560,7 +557,7 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
 
     def test_start_fails_on_occupied_path(self):
         self.start_server()
-        server = ControlServer(self.uri)
+        server = ControlServer(self.address)
         self.addCleanup(server.stop)
         with self.assertRaisesRegex(SamplingControlError, "failed to start"):
             server.start()
@@ -632,98 +629,51 @@ class NamedPipeControlServerTests(ControlServerTests, unittest.TestCase):
         self.assertFalse(server._transport._connections)
 
 
-class ControlURITests(unittest.TestCase):
-    def test_parse_control_uri_valid_unix(self):
-        cases = (
-            ("unix:///tmp/tachyon.sock", "/tmp/tachyon.sock"),
-            ("unix:/tmp/tachyon.sock", "/tmp/tachyon.sock"),
-            ("unix:tachyon.sock", "tachyon.sock"),
-            ("unix:///tmp/a%3Fb%23c%2520", "/tmp/a?b#c%20"),
-            ("unix:///tmp/a+b%20c", "/tmp/a+b c"),
-            ("unix:///tmp/caf%C3%A9", "/tmp/café"),
-        )
-        for uri, path in cases:
-            with self.subTest(uri=uri):
-                self.assertEqual(parse_control_uri(uri), ("unix", path))
+class ControlAddressTests(unittest.TestCase):
+    def test_missing_path_or_name(self):
+        for address in ("", "tachyon", ":path", "unix:", "pipe:"):
+            with self.subTest(address=address):
+                with self.assertRaisesRegex(
+                    SamplingControlAddressError, "expected unix:PATH"
+                ):
+                    ControlServer(address)
+
+    def test_null_byte(self):
+        for address in ("unix:\0socket", "pipe:a\0b"):
+            with self.subTest(address=address):
+                with self.assertRaisesRegex(
+                    SamplingControlAddressError, "null byte"
+                ):
+                    ControlServer(address)
+
+    def test_unsupported_transport(self):
+        address = "unix:/tmp/sock" if os.name == "nt" else "pipe:tachyon"
+        with self.assertRaisesRegex(
+            SamplingControlAddressError, "unsupported transport"
+        ):
+            ControlServer(address)
 
     @unittest.skipIf(os.name == "nt", "Unix byte paths")
-    def test_parse_control_uri_preserves_path_bytes(self):
-        scheme, path = parse_control_uri("unix:///tmp/a%FF")
-        self.assertEqual(scheme, "unix")
-        self.assertEqual(os.fsencode(path), b"/tmp/a\xff")
+    def test_unix_path_preserves_bytes(self):
+        path = b"/tmp/tachyon-\xff.sock"
+        server = ControlServer(f"unix:{os.fsdecode(path)}")
+        self.assertEqual(os.fsencode(server._transport._address), path)
 
-    def test_parse_control_uri_rejects_unix_host_and_empty_path(self):
-        for uri in (
-            "unix://", "unix://localhost/tmp/x", "unix://user@host/tmp/x",
-            "unix:///tmp/a%00b",
-        ):
-            with self.subTest(uri=uri):
+    def test_pipe_name(self):
+        pipe = NamedPipeTransport("tachyon", None)
+        self.assertEqual(pipe._address, r"\\.\pipe\tachyon")
+
+    def test_pipe_name_rejects_paths(self):
+        for name in (r"\\.\pipe\tachyon", r"\\remote\pipe\tachyon", r"a\b"):
+            with self.subTest(name=name):
                 with self.assertRaisesRegex(
-                    SamplingControlURIError, "control unix"
+                    SamplingControlAddressError, "backslash"
                 ):
-                    parse_control_uri(uri)
-
-    def test_parse_control_uri_rejects_query_and_fragment(self):
-        for suffix in ("?", "#", "?a=b", "#fragment"):
-            with self.subTest(suffix=suffix):
-                with self.assertRaisesRegex(
-                    SamplingControlURIError, "query and fragment"
-                ):
-                    parse_control_uri("unix:///tmp/x" + suffix)
-
-    def test_parse_control_uri_rejects_invalids(self):
-        cases = [
-            ("/tmp/x", "must include a scheme"),
-            ("unix:", "path must not be empty"),
-            ("fifo:/tmp/x", "unsupported control URI scheme"),
-            ("", "must include a scheme"),
-        ]
-        for uri, expected in cases:
-            with self.subTest(uri=uri):
-                with self.assertRaisesRegex(SamplingControlURIError, expected):
-                    parse_control_uri(uri)
-
-    def test_parse_control_uri_valid_pipe(self):
-        for path in (r"\\.\pipe\tachyon", r"\\.\pipe\tachyon?a#b%20"):
-            with self.subTest(path=path):
-                self.assertEqual(
-                    parse_control_uri(f"pipe:{path}"),
-                    ("pipe", path),
-                )
-
-    def test_parse_control_uri_rejects_invalid_pipe_paths(self):
-        for path in ("tachyon", "\\\\.\\pipe\\", r"\\remote\pipe\tachyon"):
-            with self.subTest(path=path):
-                with self.assertRaisesRegex(
-                    SamplingControlURIError, "control pipe path"
-                ):
-                    parse_control_uri(f"pipe:{path}")
-
-    def test_factory_rejects_unsupported_transport(self):
-        if os.name == "nt":
-            uri = "unix:///tmp/tachyon.sock"
-        else:
-            uri = r"pipe:\\.\pipe\tachyon"
-        with self.assertRaisesRegex(SamplingControlURIError, "unsupported"):
-            ControlServer(uri)
-
-    def test_factory_selects_transport(self):
-        if os.name == "nt":
-            uri = r"pipe:\\.\pipe\tachyon"
-            expected = NamedPipeTransport
-        else:
-            uri = "unix:///tmp/tachyon.sock"
-            expected = SocketTransport
-        server = ControlServer(uri)
-        self.addCleanup(server.stop)
-        self.assertIsInstance(server._transport, expected)
+                    NamedPipeTransport(name, None)
 
 
 class ControlCLITests(unittest.TestCase):
-    control_uri = (
-        r"pipe:\\.\pipe\tachyon" if os.name == "nt"
-        else "unix:///tmp/ignored.sock"
-    )
+    address = "pipe:tachyon" if os.name == "nt" else "unix:/tmp/ignored.sock"
 
     def test_cli_rejects_control_with_subprocesses(self):
         """--control and --subprocesses are mutually exclusive."""
@@ -732,7 +682,7 @@ class ControlCLITests(unittest.TestCase):
             "attach",
             "--subprocesses",
             "--control",
-            "unix:///tmp/x.sock",
+            self.address,
             "123",
         ]
         with (
@@ -747,8 +697,7 @@ class ControlCLITests(unittest.TestCase):
             stderr.getvalue(),
         )
 
-    def test_cli_rejects_bad_uri(self):
-        """The CLI rejects unsupported control URI schemes."""
+    def test_cli_rejects_bad_address(self):
         argv = [
             "profiling.sampling.cli",
             "attach",
@@ -763,11 +712,11 @@ class ControlCLITests(unittest.TestCase):
         ):
             cli.main()
         self.assertEqual(cm.exception.code, 2)
-        self.assertIn("unsupported control URI scheme", stderr.getvalue())
+        self.assertIn("--control: unsupported transport", stderr.getvalue())
 
     def check_control_forwarded(self, sampler, *options):
         for command, target in (("attach", "123"), ("run", __file__)):
-            argv = ["profiler", command, "--control", self.control_uri,
+            argv = ["profiler", command, "--control", self.address,
                     *options, target]
             with (
                 self.subTest(command=command),
@@ -783,7 +732,7 @@ class ControlCLITests(unittest.TestCase):
                 launch.return_value.pid = 123
                 launch.return_value.stderr = None
                 cli.main()
-                cls.assert_called_once_with(self.control_uri)
+                cls.assert_called_once_with(self.address)
                 sample.assert_called_once()
                 self.assertIs(
                     sample.call_args.kwargs.get("control_server"),
@@ -799,7 +748,7 @@ class ControlCLITests(unittest.TestCase):
 
     def test_cli_reports_control_errors_and_stops_server(self):
         argv = [
-            "profiling.sampling.cli", "attach", "--control", self.control_uri,
+            "profiling.sampling.cli", "attach", "--control", self.address,
             "123",
         ]
 

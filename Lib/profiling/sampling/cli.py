@@ -18,7 +18,7 @@ from .errors import (
     SamplingModuleNotFoundError,
     SamplingScriptNotFoundError,
     SamplingControlError,
-    SamplingControlURIError,
+    SamplingControlAddressError,
 )
 from .sample import sample, sample_live, dump_stack, _is_process_running
 from .dump import print_stack_dump
@@ -441,9 +441,9 @@ def _add_sampling_options(parser):
         help="Also profile subprocesses. Each subprocess gets its own profiler and output file.",
     )
     exclusive.add_argument(
-        "--control", metavar="URI",
-        help="control URI (unix:///path or pipe:<path> on Windows); "
-             "percent-encode special characters in Unix paths",
+        "--control", metavar="ADDRESS",
+        help="Control sampling over a Unix socket (unix:PATH) "
+             "or a Windows named pipe (pipe:NAME).",
     )
     sampling_group.add_argument(
         "--blocking",
@@ -1193,8 +1193,8 @@ Examples:
         with open_control(getattr(args, "control", None)) as server:
             args.control_server = server
             handler(args)
-    except SamplingControlURIError as exc:
-        parser.error(str(exc))
+    except SamplingControlAddressError as exc:
+        parser.error(f"argument --control: {exc}")
     except SamplingControlError as exc:
         sys.exit(f"Error: {exc}")
 

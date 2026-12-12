@@ -7,9 +7,8 @@ import socket
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from urllib.parse import unquote_to_bytes, urlsplit
 
-from .errors import SamplingControlError, SamplingControlURIError
+from .errors import SamplingControlError, SamplingControlAddressError
 
 if os.name == "nt":
     import _winapi
@@ -20,57 +19,23 @@ _MAX_INBUF_BYTES = 4 * 1024
 _MAX_CONNECTIONS = 4
 _SOCKET_PERMISSIONS = 0o600
 _QUIT_TIMEOUT = 1.0
-_PIPE_PREFIX = "\\\\.\\pipe\\"
 _PIPE_REJECT_REMOTE_CLIENTS = 0x8  # not exported by _winapi
 
 
-def parse_control_uri(uri):
-    scheme, sep, path = uri.partition(":")
-    if not sep:
-        raise SamplingControlURIError("control URI must include a scheme")
+def _create_transport(address, on_data):
+    kind, _, path = address.partition(":")
+    if not kind or not path:
+        raise SamplingControlAddressError("expected unix:PATH or pipe:NAME")
+    if "\0" in path:
+        raise SamplingControlAddressError("address contains a null byte")
 
-    if scheme not in ("unix", "pipe"):
-        raise SamplingControlURIError(
-            f"unsupported control URI scheme {scheme!r}"
-        )
-    if not path:
-        raise SamplingControlURIError("control URI path must not be empty")
-    if scheme == "pipe":
-        if (not path.lower().startswith(_PIPE_PREFIX)
-                or len(path) == len(_PIPE_PREFIX)):
-            raise SamplingControlURIError(
-                r"control pipe path must start with \\.\pipe\ "
-                "and include a name"
-            )
-        return scheme, path
-
-    try:
-        parts = urlsplit(uri, missing_as_none=True)
-        if parts.query is not None or parts.fragment is not None:
-            raise ValueError("query and fragment are not supported")
-        if parts.netloc or not parts.path:
-            raise ValueError("expected unix:///path without a host")
-        path = os.fsdecode(unquote_to_bytes(parts.path))
-        if "\0" in path:
-            raise ValueError("path must not contain null bytes")
-        return scheme, path
-    except ValueError as exc:
-        raise SamplingControlURIError(
-            f"invalid control {scheme} URI: {exc}"
-        ) from None
-
-
-def _create_transport(uri, on_data):
-    scheme, address = parse_control_uri(uri)
-    expected = "pipe" if os.name == "nt" else "unix"
-    if scheme != expected:
-        raise SamplingControlURIError(
-            f"unsupported control URI scheme {scheme!r} "
-            f"(expected {expected!r} on this platform)"
-        )
-    if scheme == "pipe":
-        return NamedPipeTransport(address, on_data)
-    return SocketTransport(address, on_data)
+    if kind == "unix" and os.name != "nt":
+        return SocketTransport(path, on_data)
+    if kind == "pipe" and os.name == "nt":
+        return NamedPipeTransport(path, on_data)
+    raise SamplingControlAddressError(
+        f"unsupported transport {kind!r} on this platform"
+    )
 
 
 _ACCEPT = sentinel("_ACCEPT")  # event source for the listener
@@ -336,8 +301,12 @@ class _PipeConnection(_Connection):
 class NamedPipeTransport(Transport):
     _description = "control pipe"
 
-    def __init__(self, path, on_data):
-        super().__init__(path, on_data)
+    def __init__(self, name, on_data):
+        if "\\" in name:
+            raise SamplingControlAddressError(
+                "pipe name must not contain a backslash"
+            )
+        super().__init__(rf"\\.\pipe\{name}", on_data)
         self._listener = None
         self._accept_op = None
 
@@ -499,16 +468,16 @@ class NamedPipeTransport(Transport):
 
 
 @contextmanager
-def open_control(uri):
+def open_control(address):
     """Serve the control endpoint while the CLI command runs."""
-    if uri is None:
+    if address is None:
         yield None
         return
 
     def terminate(signum, frame):
         raise SystemExit(128 + signum)
 
-    server = ControlServer(uri)
+    server = ControlServer(address)
     with ExitStack() as stack:
         if (os.name == "posix"
                 and threading.current_thread() is threading.main_thread()
@@ -521,12 +490,12 @@ def open_control(uri):
 
 
 class ControlServer:
-    def __init__(self, uri):
+    def __init__(self, address):
         self.enabled = True
         self.running = True
         self._quit_connection = None
         self._quit_deadline = None
-        self._transport = _create_transport(uri, self._process_input)
+        self._transport = _create_transport(address, self._process_input)
 
     def start(self):
         self._transport.start()

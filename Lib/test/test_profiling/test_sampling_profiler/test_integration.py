@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.parse import quote
 
 try:
     import _remote_debugging
@@ -973,7 +972,7 @@ class TestControlSocketIntegration(unittest.TestCase):
     def test_control_socket_disable_enable_quit_cycle(self):
         path = socket_helper.create_unix_domain_name()
         self.addCleanup(os_helper.unlink, path)
-        server = ControlServer(f"unix:{quote(os.fsencode(path))}")
+        server = ControlServer(f"unix:{path}")
         self.addCleanup(server.stop)
         server.start()
 

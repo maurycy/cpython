@@ -23,5 +23,5 @@ class SamplingControlError(SamplingProfilerError):
     """Base exception for profiler control channel errors."""
 
 
-class SamplingControlURIError(SamplingControlError):
-    """Raised when a control URI is invalid or unsupported."""
+class SamplingControlAddressError(SamplingControlError):
+    """Raised when a control address is invalid or unsupported."""
