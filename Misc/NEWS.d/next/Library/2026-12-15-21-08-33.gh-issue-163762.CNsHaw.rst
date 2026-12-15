@@ -1,0 +1,2 @@
+Fix :mod:`profiling.sampling` reporting the first sampled line as the start
+of a function in ``--gecko`` profiles.
