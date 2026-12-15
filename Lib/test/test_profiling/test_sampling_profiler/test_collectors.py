@@ -3280,6 +3280,8 @@ class TestLocationInCollectors(unittest.TestCase):
 
         # Verify function name is in string table
         self.assertIn("handle_request", string_array)
+        self.assertEqual(thread_data["funcTable"]["lineNumber"], [None])
+        self.assertEqual(thread_data["frameTable"]["line"], [50])
 
     def test_jsonl_collector_with_location_info(self):
         """Test JsonlCollector handles LocationInfo properly."""
