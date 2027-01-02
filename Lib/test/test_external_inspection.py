@@ -1710,15 +1710,12 @@ class TestGetStackTrace(RemoteInspectionTestBase):
 
             HOST = '127.0.0.1'
             PORT = socket_helper.find_unused_port()
-            connections = 0
 
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.connect(('localhost', {port}))
 
             class EchoServerProtocol(asyncio.Protocol):
                 def connection_made(self, transport):
-                    global connections
-                    connections += 1
                     self.transport = transport
 
                 def data_received(self, data):
@@ -1739,7 +1736,7 @@ class TestGetStackTrace(RemoteInspectionTestBase):
 
             async def echo_client_spam(server):
                 async with asyncio.TaskGroup() as tg:
-                    while connections < {NUM_TASKS}:
+                    for _ in range({NUM_TASKS}):
                         msg = list(ascii_lowercase + digits)
                         random.shuffle(msg)
                         tg.create_task(echo_client("".join(msg)))
@@ -1949,7 +1946,7 @@ class TestGetStackTrace(RemoteInspectionTestBase):
                         for task in entries
                         if matches_awaited_by_pattern(task)
                     ]
-                    self.assertGreaterEqual(len(tasks_with_awaited), NUM_TASKS)
+                    self.assertEqual(len(tasks_with_awaited), NUM_TASKS)
 
                     # Final task should be from echo client spam (not on Windows)
                     if sys.platform != "win32":
