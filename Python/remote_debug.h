@@ -170,7 +170,6 @@ typedef struct page_cache_entry {
 #define ALIAS_PROBE_MAX_MASK 0x3fff
 
 typedef struct {
-    uintptr_t remote_page_base;
     mach_vm_address_t local_page_base;
     uint64_t last_sample;
     int valid;
@@ -180,6 +179,7 @@ typedef struct {
 } alias_page_entry_t;
 
 typedef struct {
+    uintptr_t keys[MAX_ALIAS_PAGES];
     alias_page_entry_t pages[MAX_ALIAS_PAGES];
     mach_vm_address_t region_base;
     uint64_t sample_id;
@@ -1615,7 +1615,7 @@ alias_find_entry(proc_handle_t *handle, uintptr_t page_base)
 
     for (int i = 0; i < MAX_ALIAS_PAGES; i++) {
         alias_page_entry_t *entry = &cache->pages[i];
-        if (entry->valid && entry->remote_page_base == page_base) {
+        if (cache->keys[i] == page_base && entry->valid) {
             return entry;
         }
     }
@@ -1696,7 +1696,8 @@ alias_maybe_probe_entry(proc_handle_t *handle, alias_page_entry_t *entry)
 
     uint64_t objid = 0;
     uint64_t offset = 0;
-    int rc = alias_query_region(handle->task, entry->remote_page_base,
+    int rc = alias_query_region(handle->task,
+                                cache->keys[entry - cache->pages],
                                 &objid, &offset);
     if (rc < 0) {
         alias_invalidate_entry(entry);
@@ -1798,7 +1799,7 @@ alias_remap_page(proc_handle_t *handle,
         return -1;
     }
 
-    entry->remote_page_base = page_base;
+    cache->keys[entry - cache->pages] = page_base;
     entry->last_sample = cache->sample_id;
     entry->probe_countdown = cache->probe_mask + 1;
     entry->valid = 1;
